@@ -6,9 +6,12 @@ const WIDTH = 16;
 const HEIGHT = 18;
 const CELL_COUNT = WIDTH * HEIGHT;
 const MAX_SAMPLES = 5000;
+const MAX_INFERENCE_RECORDS = 12;
+const INFERENCE_HISTORY_KEY = "my-dads-back-inference-history-v1";
 
 type ConnectionState = "idle" | "connecting" | "connected" | "demo" | "error";
 type TouchSample = { time: number; x: number | null; y: number | null; touch: boolean; rawX: number | null; rawY: number | null };
+type InferenceRecord = { id: string; createdAt: string; result: number; pixels: number[] };
 type SerialPortLike = { readable: ReadableStream<Uint8Array> | null; open(options: { baudRate: number }): Promise<void>; close(): Promise<void> };
 type SerialNavigator = Navigator & { serial?: { requestPort(): Promise<SerialPortLike> } };
 
@@ -46,6 +49,8 @@ export function TouchMonitor() {
   const [paused, setPaused] = useState(false);
   const [error, setError] = useState("");
   const [inferenceResult, setInferenceResult] = useState<number | null>(null);
+  const [inferenceHistory, setInferenceHistory] = useState<InferenceRecord[]>([]);
+  const [copyLabel, setCopyLabel] = useState("判定用データをコピー");
   const [serialSupported, setSerialSupported] = useState(false);
   const portRef = useRef<SerialPortLike | null>(null);
   const readerRef = useRef<ReadableStreamDefaultReader<Uint8Array> | null>(null);
@@ -61,6 +66,12 @@ export function TouchMonitor() {
 
   useEffect(() => { pausedRef.current = paused; }, [paused]);
   useEffect(() => { setSerialSupported(Boolean((navigator as SerialNavigator).serial)); }, []);
+  useEffect(() => {
+    try {
+      const saved = localStorage.getItem(INFERENCE_HISTORY_KEY);
+      if (saved) setInferenceHistory((JSON.parse(saved) as InferenceRecord[]).slice(0, MAX_INFERENCE_RECORDS));
+    } catch { localStorage.removeItem(INFERENCE_HISTORY_KEY); }
+  }, []);
   const requestFrame = useCallback(() => {
     if (rafRef.current !== null) return;
     rafRef.current = requestAnimationFrame(() => { rafRef.current = null; setFrame((current) => current + 1); });
@@ -89,6 +100,19 @@ export function TouchMonitor() {
     liveRef.current = { time: 0, x: null, y: null, touch: false, rawX: null, rawY: null };
     requestFrame();
   }, [requestFrame]);
+  const recordInference = useCallback((result: number) => {
+    const record: InferenceRecord = {
+      id: `${Date.now()}-${result}`,
+      createdAt: new Date().toISOString(),
+      result,
+      pixels: Array.from(lastTouchRef.current, (value) => value > 0 ? 1 : 0),
+    };
+    setInferenceHistory((current) => {
+      const next = [record, ...current].slice(0, MAX_INFERENCE_RECORDS);
+      localStorage.setItem(INFERENCE_HISTORY_KEY, JSON.stringify(next));
+      return next;
+    });
+  }, []);
   const stopDemo = useCallback(() => { if (demoTimerRef.current) clearInterval(demoTimerRef.current); demoTimerRef.current = null; }, []);
   const disconnect = useCallback(async () => {
     stopDemo();
@@ -131,7 +155,10 @@ export function TouchMonitor() {
                   setInferenceResult(null);
                 } else if (line.startsWith("#result,")) {
                   const result = Number(line.split(",")[2]);
-                  if (Number.isInteger(result) && result >= 0 && result <= 9) setInferenceResult(result);
+                  if (Number.isInteger(result) && result >= 0 && result <= 9) {
+                    setInferenceResult(result);
+                    recordInference(result);
+                  }
                 }
                 requestFrame();
               } else {
@@ -147,6 +174,23 @@ export function TouchMonitor() {
       if ((reason as Error).name !== "NotFoundError") { setError((reason as Error).message || "シリアル接続に失敗しました。"); setConnection("error"); }
       else setConnection("idle");
     }
+  };
+  const clearInferenceHistory = () => {
+    setInferenceHistory([]);
+    localStorage.removeItem(INFERENCE_HISTORY_KEY);
+  };
+  const copyInferenceHistory = async () => {
+    const payload = inferenceHistory.map((record, index) => ({
+      no: inferenceHistory.length - index,
+      time: record.createdAt,
+      result: record.result,
+      bitmap: Array.from({ length: HEIGHT }, (_, y) => record.pixels.slice(y * WIDTH, (y + 1) * WIDTH).join("")),
+    }));
+    try {
+      await navigator.clipboard.writeText(JSON.stringify({ width: WIDTH, height: HEIGHT, records: payload }, null, 2));
+      setCopyLabel("コピーしました");
+      window.setTimeout(() => setCopyLabel("判定用データをコピー"), 1800);
+    } catch { setCopyLabel("コピーできませんでした"); }
   };
   const startDemo = () => {
     void disconnect().then(() => {
@@ -223,12 +267,20 @@ export function TouchMonitor() {
           <MetricBar label="RAW X" value={live.rawX} /><MetricBar label="RAW Y" value={live.rawY} />
           <div className="stat-row"><div><span>受信レート</span><strong>{packetTimesRef.current.length}<small> Hz</small></strong></div><div><span>サンプル</span><strong>{samplesRef.current.length.toLocaleString()}</strong></div></div>
         </section>
-        <section className="panel log-panel"><div className="panel-heading compact"><div><span className="section-kicker">SERIAL STREAM</span><h2>受信ログ</h2></div><span className="live-tag">LIVE</span></div>
-          <div className="log-lines">{rawLinesRef.current.length ? rawLinesRef.current.slice(-6).map((line, index) => <code key={`${frame}-${index}`}>{line}</code>) : <p>接続するとデータがここに流れます。</p>}</div>
+        <section className="panel history-panel"><div className="panel-heading compact"><div><span className="section-kicker">INFERENCE HISTORY</span><h2>推論ログ</h2></div><span className="history-count">{inferenceHistory.length} / {MAX_INFERENCE_RECORDS}</span></div>
+          <div className="history-actions"><button onClick={copyInferenceHistory} disabled={!inferenceHistory.length}>{copyLabel}</button><button onClick={clearInferenceHistory} disabled={!inferenceHistory.length}>履歴消去</button></div>
+          <div className="history-list">{inferenceHistory.length ? inferenceHistory.map((record, index) => (
+            <article className="history-card" key={record.id} aria-label={`推論 ${record.result}`}>
+              <div className="mini-grid" aria-label={`16×18ドット絵 ${inferenceHistory.length - index}`}>
+                {record.pixels.map((pixel, pixelIndex) => <span className={pixel ? "on" : ""} key={pixelIndex} />)}
+              </div>
+              <div className="history-result"><span>#{inferenceHistory.length - index}</span><strong>{record.result}</strong><time>{new Date(record.createdAt).toLocaleTimeString("ja-JP", { hour: "2-digit", minute: "2-digit", second: "2-digit" })}</time></div>
+            </article>
+          )) : <p className="history-empty">推論が確定すると、ドット絵と結果をここに保存します。</p>}</div>
         </section>
       </aside>
     </div>
-    <footer><span>入力形式: time_ms, x, y, touch, raw_x, raw_y</span><span>履歴はブラウザ内だけに保存されます</span></footer>
+    <footer><span className="serial-ticker">SERIAL: {rawLinesRef.current.at(-1) ?? "待機中"}</span><span>推論履歴はこのブラウザ内に最大12件保存されます</span></footer>
   </main>;
 }
 
