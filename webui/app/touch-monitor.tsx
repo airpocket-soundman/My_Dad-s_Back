@@ -45,6 +45,7 @@ export function TouchMonitor() {
   const [frame, setFrame] = useState(0);
   const [paused, setPaused] = useState(false);
   const [error, setError] = useState("");
+  const [inferenceResult, setInferenceResult] = useState<number | null>(null);
   const [serialSupported, setSerialSupported] = useState(false);
   const portRef = useRef<SerialPortLike | null>(null);
   const readerRef = useRef<ReadableStreamDefaultReader<Uint8Array> | null>(null);
@@ -125,7 +126,13 @@ export function TouchMonitor() {
               if (line.startsWith("#")) {
                 rawLinesRef.current.push(line);
                 if (rawLinesRef.current.length > 8) rawLinesRef.current.shift();
-                if (line.startsWith("#start,")) clearSurface();
+                if (line.startsWith("#start,")) {
+                  clearSurface();
+                  setInferenceResult(null);
+                } else if (line.startsWith("#result,")) {
+                  const result = Number(line.split(",")[2]);
+                  if (Number.isInteger(result) && result >= 0 && result <= 9) setInferenceResult(result);
+                }
                 requestFrame();
               } else {
                 const sample = parseLine(line);
@@ -173,7 +180,12 @@ export function TouchMonitor() {
   const live = liveRef.current; const maxHeat = Math.max(1, ...heatRef.current);
   const cells = useMemo(() => Array.from({ length: CELL_COUNT }, (_, index) => {
     const x = index % WIDTH; const y = Math.floor(index / WIDTH); const lastTouch = lastTouchRef.current[index];
-    return { index, trail: lastTouch > 0 ? 1 : 0, heat: heatRef.current[index] / maxHeat, active: live.touch && live.x === x && live.y === y };
+    return {
+      index,
+      marked: lastTouch > 0,
+      heat: heatRef.current[index] / maxHeat,
+      active: live.touch && live.x === x && live.y === y,
+    };
   }), [frame, live.touch, live.x, live.y, maxHeat]);
   const statusLabel = connection === "connected" ? "実機接続中" : connection === "demo" ? "デモ信号" : connection === "connecting" ? "接続中" : connection === "error" ? "接続エラー" : "未接続";
   const isRunning = connection === "connected" || connection === "demo";
@@ -192,11 +204,21 @@ export function TouchMonitor() {
           onPointerDown={(event) => { event.currentTarget.setPointerCapture(event.pointerId); pointerSample(event, true); }}
           onPointerMove={(event) => { if (event.currentTarget.hasPointerCapture(event.pointerId)) pointerSample(event, true); }}
           onPointerUp={(event) => { pointerSample(event, false); event.currentTarget.releasePointerCapture(event.pointerId); }}>
-          {cells.map((cell) => <span key={cell.index} className={`sensor-cell${cell.active ? " is-active" : ""}`} style={{ "--trail": cell.trail, "--heat": cell.heat } as React.CSSProperties} />)}
+          {cells.map((cell) => (
+            <span
+              key={cell.index}
+              className={`sensor-cell${cell.marked ? " is-marked" : ""}${cell.active ? " is-active" : ""}`}
+              style={{ "--heat": cell.heat } as React.CSSProperties}
+            />
+          ))}
         </div><div className="axis-row"><span>0</span><span>X · 16 columns</span><span>15</span></div>
       </section>
       <aside className="side-stack">
         <section className="panel metrics-panel"><div className="panel-heading compact"><div><span className="section-kicker">SIGNAL</span><h2>入力状態</h2></div></div>
+          <div className={`result-card${inferenceResult !== null ? " has-result" : ""}`}>
+            <div><span>MNIST INFERENCE</span><p>{inferenceResult === null ? "文字の確定待ち" : "micro:bit 推論結果"}</p></div>
+            <strong aria-label={inferenceResult === null ? "推論結果なし" : `推論結果 ${inferenceResult}`}>{inferenceResult ?? "–"}</strong>
+          </div>
           <div className="touch-state"><div className={`touch-orb${live.touch ? " is-touching" : ""}`}><span>{live.touch ? "ON" : "OFF"}</span></div><div><strong>{live.touch ? "タッチ検出" : "待機中"}</strong><p>{live.touch ? `セル ${live.x}, ${live.y}` : "センサーに触れてください"}</p></div></div>
           <MetricBar label="RAW X" value={live.rawX} /><MetricBar label="RAW Y" value={live.rawY} />
           <div className="stat-row"><div><span>受信レート</span><strong>{packetTimesRef.current.length}<small> Hz</small></strong></div><div><span>サンプル</span><strong>{samplesRef.current.length.toLocaleString()}</strong></div></div>
