@@ -12,9 +12,39 @@ type PendingBitmap = { time: number; rows: Array<number[] | null> };
 type SerialPortLike = { readable: ReadableStream<Uint8Array> | null; open(options: { baudRate: number }): Promise<void>; close(): Promise<void> };
 type SerialNavigator = Navigator & { serial?: { requestPort(): Promise<SerialPortLike> } };
 
-const daughterPrompts = ["書いた数字を当ててね〜", "どの数字かわかる？", "これは何の数字でしょうか？"];
-const fatherPrompts = ["じゃあ数字を書くよ。これなーんだ？", "お父さんから問題です。わかるかな？", "背中に書いた数字を当ててね"];
+const daughterPrompts = [
+  "書いた数字を当ててね〜", "どの数字かわかる？", "これは何の数字でしょうか？", "よーく背中を感じてね！",
+  "今から書くよ。準備はいい？", "ちょっとむずかしいかもよ？", "この数字、お父さんにわかるかな？",
+  "一回で当てられるかな〜？", "背中に注目！ いくよー！", "次の問題です。これはなーんだ？",
+];
+const fatherPrompts = [
+  "じゃあ数字を書くよ。これなーんだ？", "お父さんから問題です。わかるかな？", "背中に書いた数字を当ててね",
+  "よーし、今度はお父さんの番だよ", "いくよ。何の数字でしょう？", "これは簡単かな？",
+  "ゆっくり書くから当ててね", "次の数字、わかるかな？", "背中でしっかり感じてね",
+  "お父さんからの挑戦状です！",
+];
+const thinkingLines: Record<Speaker, string[]> = {
+  "お父さん": ["う〜ん……ちょっと待ってね", "むむむ、これは……", "背中の感覚を思い出してるよ", "ちょっと考えさせてね", "わかりそうで、わからないなあ", "たしか、こんな形だったよね", "よーし、答えを決めたぞ", "うーん、どっちだろう？"],
+  "むすめ": ["えーっと、ちょっと待って", "うーん、なんだろう？", "背中がくすぐったくて難しい！", "わかりそう！ もう少し考えるね", "あの数字かなあ？", "形を思い出してみるね", "よし、たぶんわかった！", "むむむ、迷っちゃうなあ"],
+};
+const correctLines: Record<Speaker, string[]> = {
+  "むすめ": ["正解！ {n}でした！", "ピンポーン！ {n}で大正解！", "すごい！ 答えは{n}だよ", "当たり！ よくわかったね", "せいかーい！ お父さんすごい！", "やったね、{n}で合ってるよ！"],
+  "お父さん": ["正解！ {n}でした！", "ピンポーン、{n}で正解！", "大当たり！ よくわかったね", "さすが！ 答えは{n}です", "正解だよ、すごいね！", "そのとおり、{n}でした！"],
+};
+const wrongLines: Record<Speaker, string[]> = {
+  "むすめ": ["ぶぶーっ、{n}でした！", "おしい！ 正解は{n}だよ", "ざんねん、答えは{n}でした", "ちがいまーす。{n}を書いたよ", "あとちょっと！ {n}でした", "むずかしかった？ 正解は{n}だよ"],
+  "お父さん": ["ぶぶーっ、正解は{n}でした！", "おしいね。答えは{n}だよ", "残念、{n}を書きました", "ちょっと難しかったかな？ {n}でした", "今回ははずれ。正解は{n}！", "次はきっと当たるよ。答えは{n}でした"],
+};
+const handoffToFather = ["じゃあ、今度はお父さんが問題出して！", "次はお父さんの番ね！", "交代しよう。お父さん、書いてみて！", "今度はわたしが当てる番！", "お父さんからも問題を出して〜！"];
+const handoffToDaughter = ["じゃあ、もう一度お父さんの背中でやろう！", "次はまたお父さんが当てる番だね", "交代しよう。今度は書いてくれる？", "さあ、お父さんの背中に問題をどうぞ！", "もう一回、出題をお願い！"];
 const clamp = (value: number, min: number, max: number) => Math.min(max, Math.max(min, value));
+
+function pickLine(options: string[], current = "") {
+  const candidates = options.length > 1 ? options.filter((option) => option !== current) : options;
+  return candidates[Math.floor(Math.random() * candidates.length)];
+}
+
+function withDigit(template: string, digit: number) { return template.replaceAll("{n}", String(digit)); }
 
 function parseLine(line: string): TouchSample | null {
   const fields = line.trim().split(",");
@@ -23,9 +53,14 @@ function parseLine(line: string): TouchSample | null {
   return { time: Number(fields[0]), x: touch ? Number(fields[1]) : null, y: touch ? Number(fields[2]) : null, touch, rawX: fields[4] ? Number(fields[4]) : null, rawY: fields[5] ? Number(fields[5]) : null };
 }
 
-function fatherGuess(result: number, confidence: number) {
-  const options = confidence > .82 ? [`${result}！`, `たぶん${result}だと思う！`, `${result}じゃないかな？`] : [`う〜ん、${result}かな？`, `${result}だと思うけど……`, `たぶん${result}！`];
-  return options[Math.floor(Math.random() * options.length)];
+function guessLine(who: Speaker, result: number, confidence: number, current: string) {
+  const confident = who === "お父さん"
+    ? [`${result}！`, `たぶん${result}だと思う！`, `${result}じゃないかな？`, `わかった、答えは${result}！`, `これは${result}で間違いない！`, `お父さんの答えは${result}です！`]
+    : [`${result}だと思う！`, `わかった、${result}！`, `たぶん${result}かな？`, `答えは${result}です！`, `これはきっと${result}！`, `${result}で決まり！`];
+  const unsure = who === "お父さん"
+    ? [`う〜ん、${result}かな？`, `${result}だと思うけど……`, `たぶん${result}！`, `${result}かもしれないなあ`, `${result}かな、ちょっと自信ないけど`, `${result}……でどうだ！`]
+    : [`えっと、${result}かな？`, `たぶん${result}だと思う`, `${result}かも！`, `自信ないけど${result}！`, `${result}……かなあ？`, `迷ったけど${result}にする！`];
+  return pickLine(confidence > .82 ? confident : unsure, current);
 }
 
 function speak(text: string) {
@@ -78,36 +113,37 @@ export function TouchMonitor() {
 
   const finishRound = useCallback(async (microResult: number, pixels: number[]) => {
     const responder: Speaker = speaker === "むすめ" ? "お父さん" : "むすめ";
-    setPhase("thinking"); setMicrobitResult(microResult); say("う〜ん……ちょっと待ってね", responder);
+    setPhase("thinking"); setMicrobitResult(microResult); say(pickLine(thinkingLines[responder], line), responder);
     let pc = { digit: microResult, confidence: 0 };
     try { pc = await classifyOnPc(pixels, pcModel); } catch {}
     setPcModelUsed(pcModel);
     setPcResult(pc.digit); setPcConfidence(pc.confidence);
     void fetch("/api/inferences", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id: `${Date.now()}-${microResult}`, createdAt: new Date().toISOString(), result: microResult, label: pc.digit, source: "model", pixels }) }).catch(() => {});
-  }, [pcModel, say, speaker]);
+  }, [line, pcModel, say, speaker]);
 
   const advanceDialogue = useCallback(() => {
     const responder: Speaker = speaker === "むすめ" ? "お父さん" : "むすめ";
-    if (phase === "thinking" && microbitResult !== null) { setPhase("answer"); say(fatherGuess(microbitResult, pcConfidence ?? 0), responder); return; }
+    if (phase === "thinking" && microbitResult !== null) { setPhase("answer"); say(guessLine(responder, microbitResult, pcConfidence ?? 0, line), responder); return; }
     if (phase === "answer" && microbitResult !== null && pcResult !== null) {
       const correct = microbitResult === pcResult;
       setPhase("reveal"); setScore((value) => ({ correct: value.correct + (correct ? 1 : 0), total: value.total + 1 }));
-      say(correct ? `正解！ ${pcResult}でした！` : `ぶぶーっ、${pcResult}でした！`, speaker); return;
+      const templates = correct ? correctLines[speaker] : wrongLines[speaker];
+      say(withDigit(pickLine(templates, line), pcResult), speaker); return;
     }
     if (phase === "reveal") {
       const nextRound = round + 1, switchTurn = nextRound > TURN_LENGTH;
       if (switchTurn) {
         const nextSpeaker: Speaker = speaker === "むすめ" ? "お父さん" : "むすめ";
         setRound(1); setSpeaker(nextSpeaker); setPhase("handoff"); clearDots();
-        say(nextSpeaker === "お父さん" ? "じゃあ、今度はお父さんが問題出して！" : "もう一回、お父さんの背中でやろう！", speaker);
+        say(pickLine(nextSpeaker === "お父さん" ? handoffToFather : handoffToDaughter, line), speaker);
       } else {
         setRound(nextRound); setPhase("prompt"); setMicrobitResult(null); setPcResult(null); setPcConfidence(null); clearDots();
-        say(speaker === "むすめ" ? daughterPrompts[nextRound - 1] : fatherPrompts[nextRound - 1], speaker);
+        say(pickLine(speaker === "むすめ" ? daughterPrompts : fatherPrompts, line), speaker);
       }
       return;
     }
-    if (phase === "handoff") { setPhase("prompt"); setMicrobitResult(null); setPcResult(null); setPcConfidence(null); say(speaker === "むすめ" ? daughterPrompts[0] : fatherPrompts[0], speaker); }
-  }, [clearDots, microbitResult, pcConfidence, pcResult, phase, round, say, speaker]);
+    if (phase === "handoff") { setPhase("prompt"); setMicrobitResult(null); setPcResult(null); setPcConfidence(null); say(pickLine(speaker === "むすめ" ? daughterPrompts : fatherPrompts, line), speaker); }
+  }, [clearDots, line, microbitResult, pcConfidence, pcResult, phase, round, say, speaker]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => { if (event.code === "Space" && !event.repeat) { event.preventDefault(); advanceDialogue(); } };
