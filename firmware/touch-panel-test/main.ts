@@ -138,6 +138,20 @@ function normalizeDrawing(): Buffer {
     return normalized
 }
 
+function hexByte(value: number): string {
+    const digits = "0123456789ABCDEF"
+    return digits.charAt(Math.idiv(value, 16)) + digits.charAt(value % 16)
+}
+
+function sendModelBitmap(now: number, bitmap: Buffer): void {
+    serial.writeLine("#bitmap," + now)
+    for (let y = 0; y < PANEL_HEIGHT; y++) {
+        let row = ""
+        for (let x = 0; x < PANEL_WIDTH; x++) row += hexByte(bitmap[y * PANEL_WIDTH + x])
+        serial.writeLine("#bitmap-row," + now + "," + y + "," + row)
+    }
+}
+
 function beginCharacter(now: number): void {
     drawing = pins.createBuffer(PANEL_WIDTH * PANEL_HEIGHT)
     writing = true; touchedSamples = 0; lastX = -1; lastY = -1
@@ -151,7 +165,9 @@ function finishCharacter(now: number): void {
         serial.writeLine("#discard," + now)
         return
     }
-    const result = Mnist16x18.classify(normalizeDrawing())
+    const modelBitmap = normalizeDrawing()
+    sendModelBitmap(now, modelBitmap)
+    const result = Mnist16x18.classify(modelBitmap)
     serial.writeLine("#result," + now + "," + result)
     basic.showNumber(result)
 }

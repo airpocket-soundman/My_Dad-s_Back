@@ -11,7 +11,8 @@ const INFERENCE_HISTORY_KEY = "my-dads-back-inference-history-v1";
 
 type ConnectionState = "idle" | "connecting" | "connected" | "demo" | "error";
 type TouchSample = { time: number; x: number | null; y: number | null; touch: boolean; rawX: number | null; rawY: number | null };
-type InferenceRecord = { id: string; createdAt: string; result: number; pixels: number[] };
+type InferenceRecord = { id: string; createdAt: string; result: number; label?: number | null; source?: "model" | "raw"; pixels: number[] };
+type PendingBitmap = { time: number; rows: Array<number[] | null> };
 type SerialPortLike = { readable: ReadableStream<Uint8Array> | null; open(options: { baudRate: number }): Promise<void>; close(): Promise<void> };
 type SerialNavigator = Navigator & { serial?: { requestPort(): Promise<SerialPortLike> } };
 
@@ -63,14 +64,29 @@ export function TouchMonitor() {
   const rawLinesRef = useRef<string[]>([]);
   const rafRef = useRef<number | null>(null);
   const pausedRef = useRef(false);
+  const pendingBitmapRef = useRef<PendingBitmap | null>(null);
 
   useEffect(() => { pausedRef.current = paused; }, [paused]);
   useEffect(() => { setSerialSupported(Boolean((navigator as SerialNavigator).serial)); }, []);
   useEffect(() => {
+    let localRecords: InferenceRecord[] = [];
     try {
       const saved = localStorage.getItem(INFERENCE_HISTORY_KEY);
-      if (saved) setInferenceHistory((JSON.parse(saved) as InferenceRecord[]).slice(0, MAX_INFERENCE_RECORDS));
+      if (saved) {
+        localRecords = (JSON.parse(saved) as InferenceRecord[]).slice(0, MAX_INFERENCE_RECORDS);
+        setInferenceHistory(localRecords);
+      }
     } catch { localStorage.removeItem(INFERENCE_HISTORY_KEY); }
+    void fetch("/api/inferences").then(async (response) => {
+      if (!response.ok) return;
+      const payload = await response.json() as { records?: InferenceRecord[] };
+      if (payload.records?.length) {
+        setInferenceHistory(payload.records.slice(0, MAX_INFERENCE_RECORDS));
+        localStorage.setItem(INFERENCE_HISTORY_KEY, JSON.stringify(payload.records.slice(0, MAX_INFERENCE_RECORDS)));
+      } else if (localRecords.length) {
+        setInferenceHistory(localRecords);
+      }
+    }).catch(() => {});
   }, []);
   const requestFrame = useCallback(() => {
     if (rafRef.current !== null) return;
@@ -100,18 +116,24 @@ export function TouchMonitor() {
     liveRef.current = { time: 0, x: null, y: null, touch: false, rawX: null, rawY: null };
     requestFrame();
   }, [requestFrame]);
-  const recordInference = useCallback((result: number) => {
+  const recordInference = useCallback((result: number, modelPixels?: number[]) => {
     const record: InferenceRecord = {
       id: `${Date.now()}-${result}`,
       createdAt: new Date().toISOString(),
       result,
-      pixels: Array.from(lastTouchRef.current, (value) => value > 0 ? 1 : 0),
+      source: modelPixels ? "model" : "raw",
+      pixels: modelPixels ?? Array.from(lastTouchRef.current, (value) => value > 0 ? 255 : 0),
     };
     setInferenceHistory((current) => {
       const next = [record, ...current].slice(0, MAX_INFERENCE_RECORDS);
       localStorage.setItem(INFERENCE_HISTORY_KEY, JSON.stringify(next));
       return next;
     });
+    void fetch("/api/inferences", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(record),
+    }).catch(() => {});
   }, []);
   const stopDemo = useCallback(() => { if (demoTimerRef.current) clearInterval(demoTimerRef.current); demoTimerRef.current = null; }, []);
   const disconnect = useCallback(async () => {
@@ -153,11 +175,31 @@ export function TouchMonitor() {
                 if (line.startsWith("#start,")) {
                   clearSurface();
                   setInferenceResult(null);
+                  pendingBitmapRef.current = null;
+                } else if (line.startsWith("#bitmap,")) {
+                  const time = Number(line.split(",")[1]);
+                  pendingBitmapRef.current = Number.isFinite(time) ? { time, rows: Array.from({ length: HEIGHT }, () => null) } : null;
+                } else if (line.startsWith("#bitmap-row,")) {
+                  const fields = line.split(",");
+                  const time = Number(fields[1]);
+                  const y = Number(fields[2]);
+                  const hex = fields[3] ?? "";
+                  const pendingBitmap = pendingBitmapRef.current;
+                  if (pendingBitmap && pendingBitmap.time === time && Number.isInteger(y) && y >= 0 && y < HEIGHT && /^[0-9a-fA-F]{32}$/.test(hex)) {
+                    pendingBitmap.rows[y] = Array.from({ length: WIDTH }, (_, x) => Number.parseInt(hex.slice(x * 2, x * 2 + 2), 16));
+                  }
                 } else if (line.startsWith("#result,")) {
-                  const result = Number(line.split(",")[2]);
+                  const fields = line.split(",");
+                  const time = Number(fields[1]);
+                  const result = Number(fields[2]);
                   if (Number.isInteger(result) && result >= 0 && result <= 9) {
+                    const pendingBitmap = pendingBitmapRef.current;
+                    const completeBitmap = pendingBitmap && pendingBitmap.time === time && pendingBitmap.rows.every((row) => row !== null)
+                      ? pendingBitmap.rows.flatMap((row) => row as number[])
+                      : undefined;
                     setInferenceResult(result);
-                    recordInference(result);
+                    recordInference(result, completeBitmap);
+                    pendingBitmapRef.current = null;
                   }
                 }
                 requestFrame();
@@ -178,13 +220,17 @@ export function TouchMonitor() {
   const clearInferenceHistory = () => {
     setInferenceHistory([]);
     localStorage.removeItem(INFERENCE_HISTORY_KEY);
+    void fetch("/api/inferences", { method: "DELETE" }).catch(() => {});
   };
   const copyInferenceHistory = async () => {
     const payload = inferenceHistory.map((record, index) => ({
       no: inferenceHistory.length - index,
       time: record.createdAt,
       result: record.result,
-      bitmap: Array.from({ length: HEIGHT }, (_, y) => record.pixels.slice(y * WIDTH, (y + 1) * WIDTH).join("")),
+      label: record.label ?? null,
+      source: record.source ?? "raw",
+      bitmapHex: Array.from({ length: HEIGHT }, (_, y) => record.pixels.slice(y * WIDTH, (y + 1) * WIDTH).map((pixel) => pixel.toString(16).padStart(2, "0")).join("")),
+      bitmapBinary: Array.from({ length: HEIGHT }, (_, y) => record.pixels.slice(y * WIDTH, (y + 1) * WIDTH).map((pixel) => pixel > 0 ? 1 : 0).join("")),
     }));
     try {
       await navigator.clipboard.writeText(JSON.stringify({ width: WIDTH, height: HEIGHT, records: payload }, null, 2));
@@ -271,10 +317,10 @@ export function TouchMonitor() {
           <div className="history-actions"><button onClick={copyInferenceHistory} disabled={!inferenceHistory.length}>{copyLabel}</button><button onClick={clearInferenceHistory} disabled={!inferenceHistory.length}>履歴消去</button></div>
           <div className="history-list">{inferenceHistory.length ? inferenceHistory.map((record, index) => (
             <article className="history-card" key={record.id} aria-label={`推論 ${record.result}`}>
-              <div className="mini-grid" aria-label={`16×18ドット絵 ${inferenceHistory.length - index}`}>
-                {record.pixels.map((pixel, pixelIndex) => <span className={pixel ? "on" : ""} key={pixelIndex} />)}
+              <div className="mini-grid" aria-label={`16×18モデル入力 ${inferenceHistory.length - index}`}>
+                {record.pixels.map((pixel, pixelIndex) => <span className={pixel ? "on" : ""} style={{ "--level": pixel > 1 ? pixel / 255 : pixel } as React.CSSProperties} key={pixelIndex} />)}
               </div>
-              <div className="history-result"><span>#{inferenceHistory.length - index}</span><strong>{record.result}</strong><time>{new Date(record.createdAt).toLocaleTimeString("ja-JP", { hour: "2-digit", minute: "2-digit", second: "2-digit" })}</time></div>
+              <div className="history-result"><span>#{inferenceHistory.length - index}</span><strong>{record.result}</strong><small>{record.source === "model" ? "MODEL" : "RAW"}</small><time>{new Date(record.createdAt).toLocaleTimeString("ja-JP", { hour: "2-digit", minute: "2-digit", second: "2-digit" })}</time></div>
             </article>
           )) : <p className="history-empty">推論が確定すると、ドット絵と結果をここに保存します。</p>}</div>
         </section>
