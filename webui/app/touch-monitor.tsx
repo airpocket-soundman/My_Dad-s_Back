@@ -1,336 +1,183 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { classifyOnPc } from "./pc-mnist";
 
-const WIDTH = 16;
-const HEIGHT = 18;
-const CELL_COUNT = WIDTH * HEIGHT;
-const MAX_SAMPLES = 5000;
-const MAX_INFERENCE_RECORDS = 12;
-const INFERENCE_HISTORY_KEY = "my-dads-back-inference-history-v1";
-
+const WIDTH = 16, HEIGHT = 18, CELL_COUNT = WIDTH * HEIGHT, TURN_LENGTH = 3, FADE_MS = 950;
 type ConnectionState = "idle" | "connecting" | "connected" | "demo" | "error";
+type Speaker = "むすめ" | "お父さん";
+type GamePhase = "prompt" | "drawing" | "thinking" | "answer" | "reveal" | "handoff";
 type TouchSample = { time: number; x: number | null; y: number | null; touch: boolean; rawX: number | null; rawY: number | null };
-type InferenceRecord = { id: string; createdAt: string; result: number; label?: number | null; source?: "model" | "raw"; pixels: number[] };
 type PendingBitmap = { time: number; rows: Array<number[] | null> };
 type SerialPortLike = { readable: ReadableStream<Uint8Array> | null; open(options: { baudRate: number }): Promise<void>; close(): Promise<void> };
 type SerialNavigator = Navigator & { serial?: { requestPort(): Promise<SerialPortLike> } };
 
-function clamp(value: number, min: number, max: number) { return Math.min(max, Math.max(min, value)); }
+const daughterPrompts = ["書いた数字を当ててね〜", "どの数字かわかる？", "これは何の数字でしょうか？"];
+const fatherPrompts = ["じゃあ数字を書くよ。これなーんだ？", "お父さんから問題です。わかるかな？", "背中に書いた数字を当ててね"];
+const clamp = (value: number, min: number, max: number) => Math.min(max, Math.max(min, value));
 
 function parseLine(line: string): TouchSample | null {
-  const trimmed = line.trim();
-  if (!trimmed) return null;
-  try {
-    const value = JSON.parse(trimmed) as Record<string, unknown>;
-    const touch = Boolean(Number(value.touch ?? value.pressed ?? 0));
-    return {
-      time: Number(value.t ?? value.time ?? value.time_ms ?? performance.now()),
-      x: touch ? Number(value.x) : null,
-      y: touch ? Number(value.y) : null,
-      touch,
-      rawX: value.rawX !== undefined ? Number(value.rawX) : value.raw_x !== undefined ? Number(value.raw_x) : null,
-      rawY: value.rawY !== undefined ? Number(value.rawY) : value.raw_y !== undefined ? Number(value.raw_y) : null,
-    };
-  } catch {
-    const fields = trimmed.split(",").map((field) => field.trim());
-    if (fields.length < 4 || fields.some((field, index) => index < 4 && Number.isNaN(Number(field)))) return null;
-    const touch = Number(fields[3]) !== 0;
-    return {
-      time: Number(fields[0]), x: touch ? Number(fields[1]) : null, y: touch ? Number(fields[2]) : null, touch,
-      rawX: fields[4] === undefined || fields[4] === "" ? null : Number(fields[4]),
-      rawY: fields[5] === undefined || fields[5] === "" ? null : Number(fields[5]),
-    };
-  }
+  const fields = line.trim().split(",");
+  if (fields.length < 4 || fields.slice(0, 4).some((field) => Number.isNaN(Number(field)))) return null;
+  const touch = Number(fields[3]) !== 0;
+  return { time: Number(fields[0]), x: touch ? Number(fields[1]) : null, y: touch ? Number(fields[2]) : null, touch, rawX: fields[4] ? Number(fields[4]) : null, rawY: fields[5] ? Number(fields[5]) : null };
+}
+
+function fatherGuess(result: number, confidence: number) {
+  const options = confidence > .82 ? [`${result}！`, `たぶん${result}だと思う！`, `${result}じゃないかな？`] : [`う〜ん、${result}かな？`, `${result}だと思うけど……`, `たぶん${result}！`];
+  return options[Math.floor(Math.random() * options.length)];
+}
+
+function speak(text: string) {
+  if (!("speechSynthesis" in window)) return;
+  window.speechSynthesis.cancel();
+  const utterance = new SpeechSynthesisUtterance(text.replace(/[〜……！]/g, ""));
+  utterance.lang = "ja-JP"; utterance.rate = 1.02; window.speechSynthesis.speak(utterance);
 }
 
 export function TouchMonitor() {
   const [connection, setConnection] = useState<ConnectionState>("idle");
-  const [frame, setFrame] = useState(0);
-  const [paused, setPaused] = useState(false);
+  const [serialSupported, setSerialSupported] = useState(true);
   const [error, setError] = useState("");
-  const [inferenceResult, setInferenceResult] = useState<number | null>(null);
-  const [inferenceHistory, setInferenceHistory] = useState<InferenceRecord[]>([]);
-  const [copyLabel, setCopyLabel] = useState("判定用データをコピー");
-  const [serialSupported, setSerialSupported] = useState(false);
+  const [frame, setFrame] = useState(0);
+  const [speaker, setSpeaker] = useState<Speaker>("むすめ");
+  const [phase, setPhase] = useState<GamePhase>("prompt");
+  const [round, setRound] = useState(1);
+  const [line, setLine] = useState(daughterPrompts[0]);
+  const [lineSpeaker, setLineSpeaker] = useState<Speaker>("むすめ");
+  const [microbitResult, setMicrobitResult] = useState<number | null>(null);
+  const [pcResult, setPcResult] = useState<number | null>(null);
+  const [pcConfidence, setPcConfidence] = useState<number | null>(null);
+  const [score, setScore] = useState({ correct: 0, total: 0 });
+  const [soundOn, setSoundOn] = useState(false);
   const portRef = useRef<SerialPortLike | null>(null);
   const readerRef = useRef<ReadableStreamDefaultReader<Uint8Array> | null>(null);
-  const demoTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
-  const samplesRef = useRef<TouchSample[]>([]);
-  const heatRef = useRef(new Uint32Array(CELL_COUNT));
-  const lastTouchRef = useRef(new Float64Array(CELL_COUNT));
-  const liveRef = useRef<TouchSample>({ time: 0, x: null, y: null, touch: false, rawX: null, rawY: null });
-  const packetTimesRef = useRef<number[]>([]);
-  const rawLinesRef = useRef<string[]>([]);
-  const rafRef = useRef<number | null>(null);
-  const pausedRef = useRef(false);
+  const demoTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingBitmapRef = useRef<PendingBitmap | null>(null);
+  const intensityRef = useRef(new Float64Array(CELL_COUNT));
+  const lastSeenRef = useRef(new Float64Array(CELL_COUNT));
+  const rafRef = useRef<number | null>(null);
+  const serialActiveRef = useRef(false);
 
-  useEffect(() => { pausedRef.current = paused; }, [paused]);
   useEffect(() => { setSerialSupported(Boolean((navigator as SerialNavigator).serial)); }, []);
   useEffect(() => {
-    let localRecords: InferenceRecord[] = [];
-    try {
-      const saved = localStorage.getItem(INFERENCE_HISTORY_KEY);
-      if (saved) {
-        localRecords = (JSON.parse(saved) as InferenceRecord[]).slice(0, MAX_INFERENCE_RECORDS);
-        setInferenceHistory(localRecords);
-      }
-    } catch { localStorage.removeItem(INFERENCE_HISTORY_KEY); }
-    void fetch("/api/inferences").then(async (response) => {
-      if (!response.ok) return;
-      const payload = await response.json() as { records?: InferenceRecord[] };
-      if (payload.records?.length) {
-        setInferenceHistory(payload.records.slice(0, MAX_INFERENCE_RECORDS));
-        localStorage.setItem(INFERENCE_HISTORY_KEY, JSON.stringify(payload.records.slice(0, MAX_INFERENCE_RECORDS)));
-      } else if (localRecords.length) {
-        setInferenceHistory(localRecords);
-      }
-    }).catch(() => {});
+    let active = true;
+    const animate = () => { if (active) { setFrame((value) => value + 1); rafRef.current = requestAnimationFrame(animate); } };
+    rafRef.current = requestAnimationFrame(animate);
+    return () => { active = false; if (rafRef.current) cancelAnimationFrame(rafRef.current); };
   }, []);
-  const requestFrame = useCallback(() => {
-    if (rafRef.current !== null) return;
-    rafRef.current = requestAnimationFrame(() => { rafRef.current = null; setFrame((current) => current + 1); });
+  const say = useCallback((text: string, who?: Speaker) => { setLine(text); if (who) setLineSpeaker(who); if (soundOn) speak(text); }, [soundOn]);
+  const clearDots = useCallback(() => { intensityRef.current.fill(0); lastSeenRef.current.fill(0); setFrame((value) => value + 1); }, []);
+  const acceptSample = useCallback((sample: TouchSample) => {
+    if (!sample.touch || sample.x === null || sample.y === null) return;
+    const x = clamp(Math.round(sample.x), 0, WIDTH - 1), y = clamp(Math.round(sample.y), 0, HEIGHT - 1), index = y * WIDTH + x;
+    intensityRef.current[index] = 1; lastSeenRef.current[index] = performance.now(); setPhase("drawing");
   }, []);
-  const acceptSample = useCallback((sample: TouchSample, rawLine?: string) => {
-    if (pausedRef.current) return;
-    const now = performance.now();
-    if (sample.touch && sample.x !== null && sample.y !== null) {
-      sample.x = clamp(Math.round(sample.x), 0, WIDTH - 1);
-      sample.y = clamp(Math.round(sample.y), 0, HEIGHT - 1);
-      const index = sample.y * WIDTH + sample.x;
-      heatRef.current[index] += 1;
-      lastTouchRef.current[index] = now;
-    }
-    liveRef.current = sample;
-    samplesRef.current.push(sample);
-    if (samplesRef.current.length > MAX_SAMPLES) samplesRef.current.splice(0, 1000);
-    packetTimesRef.current.push(now);
-    while (packetTimesRef.current.length && packetTimesRef.current[0] < now - 1000) packetTimesRef.current.shift();
-    if (rawLine) { rawLinesRef.current.push(rawLine); if (rawLinesRef.current.length > 8) rawLinesRef.current.shift(); }
-    requestFrame();
-  }, [requestFrame]);
-  const clearSurface = useCallback(() => {
-    heatRef.current.fill(0);
-    lastTouchRef.current.fill(0);
-    liveRef.current = { time: 0, x: null, y: null, touch: false, rawX: null, rawY: null };
-    requestFrame();
-  }, [requestFrame]);
-  const recordInference = useCallback((result: number, modelPixels?: number[]) => {
-    const record: InferenceRecord = {
-      id: `${Date.now()}-${result}`,
-      createdAt: new Date().toISOString(),
-      result,
-      source: modelPixels ? "model" : "raw",
-      pixels: modelPixels ?? Array.from(lastTouchRef.current, (value) => value > 0 ? 255 : 0),
-    };
-    setInferenceHistory((current) => {
-      const next = [record, ...current].slice(0, MAX_INFERENCE_RECORDS);
-      localStorage.setItem(INFERENCE_HISTORY_KEY, JSON.stringify(next));
-      return next;
-    });
-    void fetch("/api/inferences", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(record),
-    }).catch(() => {});
-  }, []);
-  const stopDemo = useCallback(() => { if (demoTimerRef.current) clearInterval(demoTimerRef.current); demoTimerRef.current = null; }, []);
-  const disconnect = useCallback(async () => {
-    stopDemo();
-    try { await readerRef.current?.cancel(); } catch {}
-    readerRef.current = null;
-    try { await portRef.current?.close(); } catch {}
-    portRef.current = null;
-    setConnection("idle");
-  }, [stopDemo]);
 
-  useEffect(() => () => { stopDemo(); void readerRef.current?.cancel(); }, [stopDemo]);
+  const finishRound = useCallback(async (microResult: number, pixels: number[]) => {
+    const responder: Speaker = speaker === "むすめ" ? "お父さん" : "むすめ";
+    setPhase("thinking"); setMicrobitResult(microResult); say("う〜ん……ちょっと待ってね", responder);
+    let pc = { digit: microResult, confidence: 0 };
+    try { pc = await classifyOnPc(pixels); } catch {}
+    setPcResult(pc.digit); setPcConfidence(pc.confidence);
+    void fetch("/api/inferences", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id: `${Date.now()}-${microResult}`, createdAt: new Date().toISOString(), result: microResult, label: pc.digit, source: "model", pixels }) }).catch(() => {});
+  }, [say, speaker]);
+
+  const advanceDialogue = useCallback(() => {
+    const responder: Speaker = speaker === "むすめ" ? "お父さん" : "むすめ";
+    if (phase === "thinking" && microbitResult !== null) { setPhase("answer"); say(fatherGuess(microbitResult, pcConfidence ?? 0), responder); return; }
+    if (phase === "answer" && microbitResult !== null && pcResult !== null) {
+      const correct = microbitResult === pcResult;
+      setPhase("reveal"); setScore((value) => ({ correct: value.correct + (correct ? 1 : 0), total: value.total + 1 }));
+      say(correct ? `正解！ ${pcResult}でした！` : `ぶぶーっ、${pcResult}でした！`, speaker); return;
+    }
+    if (phase === "reveal") {
+      const nextRound = round + 1, switchTurn = nextRound > TURN_LENGTH;
+      if (switchTurn) {
+        const nextSpeaker: Speaker = speaker === "むすめ" ? "お父さん" : "むすめ";
+        setRound(1); setSpeaker(nextSpeaker); setPhase("handoff"); clearDots();
+        say(nextSpeaker === "お父さん" ? "じゃあ、今度はお父さんが問題出して！" : "もう一回、お父さんの背中でやろう！", speaker);
+      } else {
+        setRound(nextRound); setPhase("prompt"); setMicrobitResult(null); setPcResult(null); setPcConfidence(null); clearDots();
+        say(speaker === "むすめ" ? daughterPrompts[nextRound - 1] : fatherPrompts[nextRound - 1], speaker);
+      }
+      return;
+    }
+    if (phase === "handoff") { setPhase("prompt"); setMicrobitResult(null); setPcResult(null); setPcConfidence(null); say(speaker === "むすめ" ? daughterPrompts[0] : fatherPrompts[0], speaker); }
+  }, [clearDots, microbitResult, pcConfidence, pcResult, phase, round, say, speaker]);
+
   useEffect(() => {
-    if (connection !== "connected" && connection !== "demo") return;
-    const timer = setInterval(requestFrame, 100);
-    return () => clearInterval(timer);
-  }, [connection, requestFrame]);
+    const onKeyDown = (event: KeyboardEvent) => { if (event.code === "Space" && !event.repeat) { event.preventDefault(); advanceDialogue(); } };
+    window.addEventListener("keydown", onKeyDown); return () => window.removeEventListener("keydown", onKeyDown);
+  }, [advanceDialogue]);
+
+  const disconnect = useCallback(async () => {
+    serialActiveRef.current = false;
+    if (demoTimerRef.current) window.clearTimeout(demoTimerRef.current);
+    try { await readerRef.current?.cancel(); } catch {} try { await portRef.current?.close(); } catch {}
+    readerRef.current = null; portRef.current = null; setConnection("idle");
+  }, []);
+  useEffect(() => () => { serialActiveRef.current = false; void readerRef.current?.cancel(); }, []);
 
   const connect = async () => {
     const serial = (navigator as SerialNavigator).serial;
-    if (!serial) { setError("このブラウザはWeb Serialに対応していません。ChromeまたはEdgeで開いてください。"); setConnection("error"); return; }
+    if (!serial) { setError("ChromeまたはEdgeで開いてください"); setConnection("error"); return; }
     setConnection("connecting"); setError("");
     try {
-      const port = await serial.requestPort();
-      await port.open({ baudRate: 115200 });
-      portRef.current = port; setConnection("connected");
+      const port = await serial.requestPort(); await port.open({ baudRate: 115200 });
+      portRef.current = port; serialActiveRef.current = true; setConnection("connected");
       const decoder = new TextDecoder(); let pending = "";
-      while (port.readable) {
+      while (port.readable && serialActiveRef.current) {
         const reader = port.readable.getReader(); readerRef.current = reader;
         try {
-          while (true) {
+          while (serialActiveRef.current) {
             const { value, done } = await reader.read(); if (done) break;
-            pending += decoder.decode(value, { stream: true });
-            const lines = pending.split(/\r?\n/); pending = lines.pop() ?? "";
-            for (const line of lines) {
-              if (line.startsWith("#")) {
-                rawLinesRef.current.push(line);
-                if (rawLinesRef.current.length > 8) rawLinesRef.current.shift();
-                if (line.startsWith("#start,")) {
-                  clearSurface();
-                  setInferenceResult(null);
-                  pendingBitmapRef.current = null;
-                } else if (line.startsWith("#bitmap,")) {
-                  const time = Number(line.split(",")[1]);
-                  pendingBitmapRef.current = Number.isFinite(time) ? { time, rows: Array.from({ length: HEIGHT }, () => null) } : null;
-                } else if (line.startsWith("#bitmap-row,")) {
-                  const fields = line.split(",");
-                  const time = Number(fields[1]);
-                  const y = Number(fields[2]);
-                  const hex = fields[3] ?? "";
-                  const pendingBitmap = pendingBitmapRef.current;
-                  if (pendingBitmap && pendingBitmap.time === time && Number.isInteger(y) && y >= 0 && y < HEIGHT && /^[0-9a-fA-F]{32}$/.test(hex)) {
-                    pendingBitmap.rows[y] = Array.from({ length: WIDTH }, (_, x) => Number.parseInt(hex.slice(x * 2, x * 2 + 2), 16));
-                  }
-                } else if (line.startsWith("#result,")) {
-                  const fields = line.split(",");
-                  const time = Number(fields[1]);
-                  const result = Number(fields[2]);
-                  if (Number.isInteger(result) && result >= 0 && result <= 9) {
-                    const pendingBitmap = pendingBitmapRef.current;
-                    const completeBitmap = pendingBitmap && pendingBitmap.time === time && pendingBitmap.rows.every((row) => row !== null)
-                      ? pendingBitmap.rows.flatMap((row) => row as number[])
-                      : undefined;
-                    setInferenceResult(result);
-                    recordInference(result, completeBitmap);
-                    pendingBitmapRef.current = null;
-                  }
-                }
-                requestFrame();
-              } else {
-                const sample = parseLine(line);
-                if (sample) acceptSample(sample, line);
-              }
+            pending += decoder.decode(value, { stream: true }); const lines = pending.split(/\r?\n/); pending = lines.pop() ?? "";
+            for (const serialLine of lines) {
+              if (serialLine.startsWith("#start,")) { clearDots(); setMicrobitResult(null); setPcResult(null); setPhase("drawing"); }
+              else if (serialLine.startsWith("#bitmap,")) { pendingBitmapRef.current = { time: Number(serialLine.split(",")[1]), rows: Array.from({ length: HEIGHT }, () => null) }; }
+              else if (serialLine.startsWith("#bitmap-row,")) {
+                const [, timeText, yText, hex = ""] = serialLine.split(","); const bitmap = pendingBitmapRef.current, time = Number(timeText), y = Number(yText);
+                if (bitmap?.time === time && y >= 0 && y < HEIGHT && /^[0-9a-fA-F]{32}$/.test(hex)) bitmap.rows[y] = Array.from({ length: WIDTH }, (_, x) => Number.parseInt(hex.slice(x * 2, x * 2 + 2), 16));
+              } else if (serialLine.startsWith("#result,")) {
+                const [, timeText, resultText] = serialLine.split(","), bitmap = pendingBitmapRef.current, result = Number(resultText);
+                const pixels = bitmap?.time === Number(timeText) && bitmap.rows.every(Boolean) ? bitmap.rows.flatMap((row) => row as number[]) : Array.from(intensityRef.current, (value) => Math.round(value * 255));
+                if (Number.isInteger(result) && result >= 0 && result <= 9) void finishRound(result, pixels); pendingBitmapRef.current = null;
+              } else { const sample = parseLine(serialLine); if (sample) acceptSample(sample); }
             }
           }
         } finally { reader.releaseLock(); readerRef.current = null; }
-        break;
       }
     } catch (reason) {
-      if ((reason as Error).name !== "NotFoundError") { setError((reason as Error).message || "シリアル接続に失敗しました。"); setConnection("error"); }
-      else setConnection("idle");
+      if ((reason as Error).name === "NotFoundError") setConnection("idle"); else { setError((reason as Error).message || "接続できませんでした"); setConnection("error"); }
     }
   };
-  const clearInferenceHistory = () => {
-    setInferenceHistory([]);
-    localStorage.removeItem(INFERENCE_HISTORY_KEY);
-    void fetch("/api/inferences", { method: "DELETE" }).catch(() => {});
-  };
-  const copyInferenceHistory = async () => {
-    const payload = inferenceHistory.map((record, index) => ({
-      no: inferenceHistory.length - index,
-      time: record.createdAt,
-      result: record.result,
-      label: record.label ?? null,
-      source: record.source ?? "raw",
-      bitmapHex: Array.from({ length: HEIGHT }, (_, y) => record.pixels.slice(y * WIDTH, (y + 1) * WIDTH).map((pixel) => pixel.toString(16).padStart(2, "0")).join("")),
-      bitmapBinary: Array.from({ length: HEIGHT }, (_, y) => record.pixels.slice(y * WIDTH, (y + 1) * WIDTH).map((pixel) => pixel > 0 ? 1 : 0).join("")),
-    }));
-    try {
-      await navigator.clipboard.writeText(JSON.stringify({ width: WIDTH, height: HEIGHT, records: payload }, null, 2));
-      setCopyLabel("コピーしました");
-      window.setTimeout(() => setCopyLabel("判定用データをコピー"), 1800);
-    } catch { setCopyLabel("コピーできませんでした"); }
-  };
-  const startDemo = () => {
-    void disconnect().then(() => {
-      setConnection("demo"); setError(""); const started = performance.now();
-      demoTimerRef.current = setInterval(() => {
-        const elapsed = performance.now() - started; const phase = elapsed / 850; const touching = Math.floor(elapsed / 2400) % 4 !== 3;
-        const x = Math.round(7.5 + 6.4 * Math.sin(phase * 1.7)); const y = Math.round(8.5 + 7.1 * Math.sin(phase * 2.3 + 0.7));
-        const sample: TouchSample = { time: Math.round(elapsed), x: touching ? x : null, y: touching ? y : null, touch: touching,
-          rawX: touching ? Math.round((x / (WIDTH - 1)) * 900 + 55) : 0, rawY: touching ? Math.round((y / (HEIGHT - 1)) * 894 + 61) : 0 };
-        acceptSample(sample, JSON.stringify({ t: sample.time, x, y, touch: touching ? 1 : 0, rawX: sample.rawX, rawY: sample.rawY }));
-      }, 20);
-    });
-  };
-  const clearData = () => {
-    samplesRef.current = []; rawLinesRef.current = []; packetTimesRef.current = [];
-    clearSurface();
-  };
-  const exportCsv = () => {
-    const rows = ["time_ms,x,y,touch,raw_x,raw_y", ...samplesRef.current.map((sample) =>
-      [sample.time, sample.x ?? "", sample.y ?? "", sample.touch ? 1 : 0, sample.rawX ?? "", sample.rawY ?? ""].join(","))];
-    const url = URL.createObjectURL(new Blob([rows.join("\n")], { type: "text/csv;charset=utf-8" }));
-    const link = document.createElement("a"); link.href = url; link.download = `touch-panel-${new Date().toISOString().replace(/[:.]/g, "-")}.csv`; link.click(); URL.revokeObjectURL(url);
-  };
-  const pointerSample = (event: React.PointerEvent<HTMLDivElement>, touching: boolean) => {
-    const bounds = event.currentTarget.getBoundingClientRect();
-    const x = clamp(Math.floor(((event.clientX - bounds.left) / bounds.width) * WIDTH), 0, WIDTH - 1);
-    const y = clamp(Math.floor(((event.clientY - bounds.top) / bounds.height) * HEIGHT), 0, HEIGHT - 1);
-    acceptSample({ time: performance.now(), x: touching ? x : null, y: touching ? y : null, touch: touching, rawX: null, rawY: null });
-  };
 
-  const live = liveRef.current; const maxHeat = Math.max(1, ...heatRef.current);
-  const cells = useMemo(() => Array.from({ length: CELL_COUNT }, (_, index) => {
-    const x = index % WIDTH; const y = Math.floor(index / WIDTH); const lastTouch = lastTouchRef.current[index];
-    return {
-      index,
-      marked: lastTouch > 0,
-      heat: heatRef.current[index] / maxHeat,
-      active: live.touch && live.x === x && live.y === y,
+  const playDemo = async () => {
+    await disconnect(); clearDots(); setConnection("demo"); setPhase("drawing"); setMicrobitResult(null); setPcResult(null);
+    const digit = [3, 6, 2, 8][(score.total + round) % 4];
+    const paths: Record<number, Array<[number, number]>> = {
+      2:[[4,3],[6,2],[9,2],[11,4],[10,7],[8,9],[6,11],[4,14],[7,15],[10,15],[12,15]],
+      3:[[4,3],[7,2],[10,3],[11,5],[9,8],[6,8],[9,8],[11,11],[10,14],[7,15],[4,14]],
+      6:[[10,2],[7,3],[5,6],[4,10],[5,14],[8,15],[11,13],[11,10],[9,8],[6,9]],
+      8:[[7,2],[10,3],[11,6],[9,8],[6,8],[4,6],[5,3],[7,2],[9,8],[11,11],[10,14],[7,15],[4,13],[4,10],[6,8]],
     };
-  }), [frame, live.touch, live.x, live.y, maxHeat]);
-  const statusLabel = connection === "connected" ? "実機接続中" : connection === "demo" ? "デモ信号" : connection === "connecting" ? "接続中" : connection === "error" ? "接続エラー" : "未接続";
-  const isRunning = connection === "connected" || connection === "demo";
-  return <main className="monitor-shell">
-    <header className="topbar"><div className="brand-block"><span className="eyebrow">MY DAD’S BACK · SENSOR LAB</span><h1>Touch Panel Monitor</h1><p>16 × 18 センサーの接触、座標、信号品質をリアルタイムで確認</p></div><div className={`status-pill status-${connection}`}><span className="status-dot" />{statusLabel}</div></header>
-    <section className="control-strip" aria-label="接続操作">
-      <button className="primary-button" onClick={isRunning ? disconnect : connect} disabled={connection === "connecting"}>{isRunning ? "切断する" : "micro:bitを接続"}</button>
-      <button className="ghost-button" onClick={startDemo}>{connection === "demo" ? "デモを再開" : "デモで試す"}</button><span className="control-separator" />
-      <button className="icon-button" onClick={() => setPaused((value) => !value)}>{paused ? "再開" : "一時停止"}</button><button className="icon-button" onClick={clearData}>クリア</button><button className="icon-button" onClick={exportCsv} disabled={!samplesRef.current.length}>CSV保存</button>
-      <div className="protocol-note"><strong>115200 baud</strong><span>JSON / CSV 自動判定</span></div>
-    </section>
-    {(!serialSupported || error) && <div className="notice" role="alert">{error || "Web Serial接続にはデスクトップ版ChromeまたはEdgeと、localhostまたはHTTPSが必要です。デモ表示は利用できます。"}</div>}
-    <div className="dashboard-grid">
-      <section className="panel sensor-panel"><div className="panel-heading"><div><span className="section-kicker">LIVE SURFACE</span><h2>タッチ面</h2></div><span className="coordinate-readout">X&nbsp;{live.touch ? String(live.x).padStart(2, "0") : "--"} / Y&nbsp;{live.touch ? String(live.y).padStart(2, "0") : "--"}</span></div>
-        <div className="sensor-grid" role="application" aria-label="16列18行のタッチセンサー。ドラッグして入力を試せます"
-          onPointerDown={(event) => { event.currentTarget.setPointerCapture(event.pointerId); pointerSample(event, true); }}
-          onPointerMove={(event) => { if (event.currentTarget.hasPointerCapture(event.pointerId)) pointerSample(event, true); }}
-          onPointerUp={(event) => { pointerSample(event, false); event.currentTarget.releasePointerCapture(event.pointerId); }}>
-          {cells.map((cell) => (
-            <span
-              key={cell.index}
-              className={`sensor-cell${cell.marked ? " is-marked" : ""}${cell.active ? " is-active" : ""}`}
-              style={{ "--heat": cell.heat } as React.CSSProperties}
-            />
-          ))}
-        </div><div className="axis-row"><span>0</span><span>X · 16 columns</span><span>15</span></div>
-      </section>
-      <aside className="side-stack">
-        <section className="panel metrics-panel"><div className="panel-heading compact"><div><span className="section-kicker">SIGNAL</span><h2>入力状態</h2></div></div>
-          <div className={`result-card${inferenceResult !== null ? " has-result" : ""}`}>
-            <div><span>MNIST INFERENCE</span><p>{inferenceResult === null ? "文字の確定待ち" : "micro:bit 推論結果"}</p></div>
-            <strong aria-label={inferenceResult === null ? "推論結果なし" : `推論結果 ${inferenceResult}`}>{inferenceResult ?? "–"}</strong>
-          </div>
-          <div className="touch-state"><div className={`touch-orb${live.touch ? " is-touching" : ""}`}><span>{live.touch ? "ON" : "OFF"}</span></div><div><strong>{live.touch ? "タッチ検出" : "待機中"}</strong><p>{live.touch ? `セル ${live.x}, ${live.y}` : "センサーに触れてください"}</p></div></div>
-          <MetricBar label="RAW X" value={live.rawX} /><MetricBar label="RAW Y" value={live.rawY} />
-          <div className="stat-row"><div><span>受信レート</span><strong>{packetTimesRef.current.length}<small> Hz</small></strong></div><div><span>サンプル</span><strong>{samplesRef.current.length.toLocaleString()}</strong></div></div>
-        </section>
-        <section className="panel history-panel"><div className="panel-heading compact"><div><span className="section-kicker">INFERENCE HISTORY</span><h2>推論ログ</h2></div><span className="history-count">{inferenceHistory.length} / {MAX_INFERENCE_RECORDS}</span></div>
-          <div className="history-actions"><button onClick={copyInferenceHistory} disabled={!inferenceHistory.length}>{copyLabel}</button><button onClick={clearInferenceHistory} disabled={!inferenceHistory.length}>履歴消去</button></div>
-          <div className="history-list">{inferenceHistory.length ? inferenceHistory.map((record, index) => (
-            <article className="history-card" key={record.id} aria-label={`推論 ${record.result}`}>
-              <div className="mini-grid" aria-label={`16×18モデル入力 ${inferenceHistory.length - index}`}>
-                {record.pixels.map((pixel, pixelIndex) => <span className={pixel ? "on" : ""} style={{ "--level": pixel > 1 ? pixel / 255 : pixel } as React.CSSProperties} key={pixelIndex} />)}
-              </div>
-              <div className="history-result"><span>#{inferenceHistory.length - index}</span><strong>{record.result}</strong><small>{record.source === "model" ? "MODEL" : "RAW"}</small><time>{new Date(record.createdAt).toLocaleTimeString("ja-JP", { hour: "2-digit", minute: "2-digit", second: "2-digit" })}</time></div>
-            </article>
-          )) : <p className="history-empty">推論が確定すると、ドット絵と結果をここに保存します。</p>}</div>
-        </section>
-      </aside>
-    </div>
-    <footer><span className="serial-ticker">SERIAL: {rawLinesRef.current.at(-1) ?? "待機中"}</span><span>推論履歴はこのブラウザ内に最大12件保存されます</span></footer>
-  </main>;
-}
+    const points = paths[digit]; let index = 0;
+    const tick = () => {
+      if (index < points.length) { const [x,y] = points[index++]; acceptSample({ time:performance.now(),x,y,touch:true,rawX:null,rawY:null }); demoTimerRef.current = window.setTimeout(tick, 90); }
+      else { const pixels = Array.from({ length:CELL_COUNT }, () => 0); points.forEach(([x,y]) => { pixels[y*WIDTH+x] = 255; }); demoTimerRef.current = window.setTimeout(() => { void finishRound(digit,pixels); },700); }
+    }; tick();
+  };
 
-function MetricBar({ label, value }: { label: string; value: number | null }) {
-  const percentage = value === null ? 0 : clamp((value / 1023) * 100, 0, 100);
-  return <div className="metric-bar"><div><span>{label}</span><strong>{value === null ? "----" : Math.round(value)}</strong></div><div className="bar-track"><span style={{ width: `${percentage}%` }} /></div></div>;
+  const dots = useMemo(() => { const now = performance.now(); return Array.from({ length:CELL_COUNT }, (_,index) => ({ index, opacity:lastSeenRef.current[index] ? clamp(1-(now-lastSeenRef.current[index])/FADE_MS,0,1) : 0 })); }, [frame]);
+  const isFatherBack = speaker === "むすめ";
+  const status = connection === "connected" ? "micro:bit 接続中" : connection === "demo" ? "デモプレイ" : connection === "connecting" ? "接続中…" : "未接続";
+  const canAdvance = phase === "thinking" || phase === "answer" || phase === "reveal" || phase === "handoff";
+
+  return <main className={`game-shell${canAdvance ? " can-advance" : ""}`} onClick={canAdvance ? advanceDialogue : undefined}>
+    <header className="game-header"><div><p className="game-mark">MY DAD&apos;S BACK</p><h1>{isFatherBack ? "おとうさんのせなか" : "むすめのせなか"}</h1></div><div className="game-tools"><span className={`connection-badge state-${connection}`}><i />{status}</span><button className="sound-button" onClick={() => setSoundOn((value) => !value)} aria-pressed={soundOn}>{soundOn ? "声 ON" : "声 OFF"}</button></div></header>
+    <section className="play-stage" aria-label="背中に数字を書くゲーム"><div className="portrait-wrap"><img src={isFatherBack ? "/characters/papa.png" : "/characters/sweetie.png"} alt={isFatherBack ? "お父さんの後ろ姿" : "娘の後ろ姿"} /><div className={`touch-overlay${phase === "thinking" ? " is-thinking" : ""}`} aria-label="タッチ入力表示領域">{dots.map((dot) => <span key={dot.index} style={{ opacity:dot.opacity,transform:`scale(${.55+dot.opacity*.7})` }} />)}{phase === "thinking" && <div className="thinking-ripple"><b/><b/><b/></div>}</div></div><aside className="round-card"><span>ROUND</span><strong>{round}</strong><small>/ {TURN_LENGTH}</small><div className="score-line">お父さんの正解　<b>{score.correct}</b> / {score.total}</div></aside></section>
+    <section className={`speech-card speaker-${lineSpeaker === "むすめ" ? "daughter" : "father"}`} aria-live="polite"><div className="speaker-icon">{lineSpeaker === "むすめ" ? "娘" : "父"}</div><div><p>{line}</p>{canAdvance && <small className="advance-hint">タップ または スペースキー</small>}</div>{phase === "reveal" && <div className="answer-chip"><span>PC判定</span><b>{pcResult}</b><small>{pcConfidence !== null ? `${Math.round(pcConfidence*100)}%` : ""}</small></div>}{phase === "answer" && <div className="answer-chip dad"><span>micro:bit</span><b>{microbitResult}</b></div>}</section>
+    <nav className="game-controls" aria-label="ゲーム操作" onClick={(event) => event.stopPropagation()}><button className="connect-button" onClick={connection === "connected" ? disconnect : connect} disabled={connection === "connecting"}>{connection === "connected" ? "micro:bitを切断" : "micro:bitを接続"}</button><button className="demo-button" onClick={playDemo}>デモで遊ぶ</button>{!serialSupported && <p>実機接続はデスクトップ版Chrome / Edgeで利用できます。</p>}{error && <p className="game-error">{error}</p>}</nav>
+  </main>;
 }

@@ -1,9 +1,10 @@
 import type { Metadata } from "next";
-import { Geist, Geist_Mono } from "next/font/google";
+import { Kosugi_Maru, Geist_Mono } from "next/font/google";
 import "./globals.css";
 
-const geistSans = Geist({
-  variable: "--font-geist-sans",
+const gameFont = Kosugi_Maru({
+  variable: "--font-game",
+  weight: "400",
   subsets: ["latin"],
 });
 
@@ -13,8 +14,8 @@ const geistMono = Geist_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "Touch Panel Monitor | My Dad’s Back",
-  description: "micro:bitと16×18タッチセンサーのリアルタイム試験画面",
+  title: "My Dad’s Back｜背中に書いた数字を当てよう",
+  description: "micro:bitとタッチパネルで遊ぶ、親子の数字当てゲーム",
 };
 
 export default function RootLayout({
@@ -25,7 +26,7 @@ export default function RootLayout({
   return (
     <html lang="ja">
       <body
-        className={`${geistSans.variable} ${geistMono.variable} antialiased`}
+        className={`${gameFont.variable} ${geistMono.variable}`}
       >
         {children}
       </body>

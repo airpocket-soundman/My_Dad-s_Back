@@ -27,7 +27,7 @@ export async function GET() {
 
 export async function POST(request: Request) {
   try {
-    const payload = await request.json() as { id?: string; createdAt?: string; result?: number; pixels?: number[]; source?: string };
+    const payload = await request.json() as { id?: string; createdAt?: string; result?: number; label?: number | null; pixels?: number[]; source?: string };
     if (!payload.id || !Number.isInteger(payload.result) || !Array.isArray(payload.pixels) || payload.pixels.length !== PIXEL_COUNT) {
       return Response.json({ error: "Invalid inference record" }, { status: 400 });
     }
@@ -35,6 +35,7 @@ export async function POST(request: Request) {
       id: payload.id,
       createdAt: payload.createdAt ?? new Date().toISOString(),
       result: payload.result as number,
+      label: Number.isInteger(payload.label) ? payload.label : null,
       source: payload.source === "raw" ? "raw" : "model",
       pixelsHex: encodePixels(payload.pixels),
     };
