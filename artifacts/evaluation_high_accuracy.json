@@ -1,0 +1,7 @@
+{
+  "model": "288-256-128-10 MLP, ReLU",
+  "validation_accuracy": 0.9826,
+  "test_accuracy": 0.9782,
+  "bytes": 432680,
+  "training_seconds": 17.508793400003924
+}
