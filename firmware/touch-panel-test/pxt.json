@@ -1,0 +1,14 @@
+{
+    "name": "touch-panel-test",
+    "version": "0.1.0",
+    "description": "16x18 resistive touch panel serial test for micro:bit V2",
+    "dependencies": {
+        "core": "*",
+        "microphone": "*"
+    },
+    "files": [
+        "model.ts",
+        "main.ts"
+    ],
+    "preferredEditor": "tsprj"
+}

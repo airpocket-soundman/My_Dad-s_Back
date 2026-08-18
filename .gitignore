@@ -1,0 +1,14 @@
+data/raw/
+__pycache__/
+*.pyc
+.venv/
+firmware/makecode/node_modules/
+firmware/makecode/pxt_modules/
+firmware/makecode/built/
+firmware/makecode/package-lock.json
+firmware/makecode/tsconfig.json
+firmware/touch-panel-test/node_modules/
+firmware/touch-panel-test/pxt_modules/
+firmware/touch-panel-test/built/
+firmware/touch-panel-test/package-lock.json
+firmware/touch-panel-test/tsconfig.json
