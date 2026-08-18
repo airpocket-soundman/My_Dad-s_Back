@@ -82,6 +82,12 @@ export function TouchMonitor() {
     if (rawLine) { rawLinesRef.current.push(rawLine); if (rawLinesRef.current.length > 8) rawLinesRef.current.shift(); }
     requestFrame();
   }, [requestFrame]);
+  const clearSurface = useCallback(() => {
+    heatRef.current.fill(0);
+    lastTouchRef.current.fill(0);
+    liveRef.current = { time: 0, x: null, y: null, touch: false, rawX: null, rawY: null };
+    requestFrame();
+  }, [requestFrame]);
   const stopDemo = useCallback(() => { if (demoTimerRef.current) clearInterval(demoTimerRef.current); demoTimerRef.current = null; }, []);
   const disconnect = useCallback(async () => {
     stopDemo();
@@ -115,7 +121,17 @@ export function TouchMonitor() {
             const { value, done } = await reader.read(); if (done) break;
             pending += decoder.decode(value, { stream: true });
             const lines = pending.split(/\r?\n/); pending = lines.pop() ?? "";
-            for (const line of lines) { const sample = parseLine(line); if (sample) acceptSample(sample, line); }
+            for (const line of lines) {
+              if (line.startsWith("#")) {
+                rawLinesRef.current.push(line);
+                if (rawLinesRef.current.length > 8) rawLinesRef.current.shift();
+                if (line.startsWith("#start,")) clearSurface();
+                requestFrame();
+              } else {
+                const sample = parseLine(line);
+                if (sample) acceptSample(sample, line);
+              }
+            }
           }
         } finally { reader.releaseLock(); readerRef.current = null; }
         break;
@@ -138,8 +154,8 @@ export function TouchMonitor() {
     });
   };
   const clearData = () => {
-    samplesRef.current = []; heatRef.current.fill(0); lastTouchRef.current.fill(0); rawLinesRef.current = []; packetTimesRef.current = [];
-    liveRef.current = { time: 0, x: null, y: null, touch: false, rawX: null, rawY: null }; requestFrame();
+    samplesRef.current = []; rawLinesRef.current = []; packetTimesRef.current = [];
+    clearSurface();
   };
   const exportCsv = () => {
     const rows = ["time_ms,x,y,touch,raw_x,raw_y", ...samplesRef.current.map((sample) =>
@@ -156,8 +172,8 @@ export function TouchMonitor() {
 
   const live = liveRef.current; const maxHeat = Math.max(1, ...heatRef.current);
   const cells = useMemo(() => Array.from({ length: CELL_COUNT }, (_, index) => {
-    const x = index % WIDTH; const y = Math.floor(index / WIDTH); const lastTouch = lastTouchRef.current[index]; const age = performance.now() - lastTouch;
-    return { index, trail: lastTouch > 0 && age < 1800 ? 1 - age / 1800 : 0, heat: heatRef.current[index] / maxHeat, active: live.touch && live.x === x && live.y === y };
+    const x = index % WIDTH; const y = Math.floor(index / WIDTH); const lastTouch = lastTouchRef.current[index];
+    return { index, trail: lastTouch > 0 ? 1 : 0, heat: heatRef.current[index] / maxHeat, active: live.touch && live.x === x && live.y === y };
   }), [frame, live.touch, live.x, live.y, maxHeat]);
   const statusLabel = connection === "connected" ? "実機接続中" : connection === "demo" ? "デモ信号" : connection === "connecting" ? "接続中" : connection === "error" ? "接続エラー" : "未接続";
   const isRunning = connection === "connected" || connection === "demo";
