@@ -11,12 +11,20 @@ const X_RAW_MIN = 55
 const X_RAW_MAX = 955
 const Y_RAW_MIN = 61
 const Y_RAW_MAX = 955
+const ADC_SETTLE_US = 100
+const ADC_SAMPLES = 7
+const ADC_SAMPLE_GAP_US = 12
+const FILTER_OLD_WEIGHT = 3
+const TOUCH_ON_SAMPLES = 1
+const TOUCH_OFF_SAMPLES = 3
 const TOUCH_SCAN_PAUSE_MS = 2
 const IDLE_REPORT_MS = 20
-const STROKE_BREAK_MS = 120
+// Reconnect only brief contact gaps. A conservative threshold prevents the
+// start of the next intentional stroke from being joined to the previous one.
+const STROKE_BREAK_MS = 500
 // Keep one character open long enough to move the finger between strokes.
 // STROKE_BREAK_MS still prevents separate strokes from being connected.
-const CHARACTER_END_MS = 1300
+const CHARACTER_END_MS = 2600
 const PANEL_WIDTH = 16
 const PANEL_HEIGHT = 18
 
@@ -41,22 +49,45 @@ function detectTouch(): boolean {
     return detected
 }
 
+function medianAnalog(pin: AnalogPin): number {
+    const values: number[] = []
+    // The first conversion after changing the driven axis can contain charge
+    // left by the previous ADC configuration, so discard it.
+    pins.analogReadPin(pin)
+    control.waitMicros(ADC_SAMPLE_GAP_US)
+    for (let sample = 0; sample < ADC_SAMPLES; sample++) {
+        const value = pins.analogReadPin(pin)
+        let position = values.length
+        values.push(value)
+        while (position > 0 && values[position - 1] > value) {
+            values[position] = values[position - 1]
+            position -= 1
+        }
+        values[position] = value
+        if (sample + 1 < ADC_SAMPLES) control.waitMicros(ADC_SAMPLE_GAP_US)
+    }
+    return values[Math.idiv(ADC_SAMPLES, 2)]
+}
+
 function readRawX(): number {
     releaseAll()
     pins.digitalWritePin(X1_DIGITAL, 0)
     pins.digitalWritePin(X2, 1)
-    release(Y1_DIGITAL); control.waitMicros(30)
-    pins.analogReadPin(Y1_ANALOG); control.waitMicros(10)
-    return pins.analogReadPin(Y1_ANALOG)
+    release(Y1_DIGITAL); control.waitMicros(ADC_SETTLE_US)
+    return medianAnalog(Y1_ANALOG)
 }
 
 function readRawY(): number {
     releaseAll()
     pins.digitalWritePin(Y1_DIGITAL, 0)
     pins.digitalWritePin(Y2, 1)
-    release(X1_DIGITAL); control.waitMicros(30)
-    pins.analogReadPin(X1_ANALOG); control.waitMicros(10)
-    return pins.analogReadPin(X1_ANALOG)
+    release(X1_DIGITAL); control.waitMicros(ADC_SETTLE_US)
+    return medianAnalog(X1_ANALOG)
+}
+
+function smoothRaw(previous: number, current: number): number {
+    if (previous < 0) return current
+    return Math.idiv(previous * FILTER_OLD_WEIGHT + current + Math.idiv(FILTER_OLD_WEIGHT + 1, 2), FILTER_OLD_WEIGHT + 1)
 }
 
 function mapCell(raw: number, minimum: number, maximum: number, cells: number): number {
@@ -65,7 +96,36 @@ function mapCell(raw: number, minimum: number, maximum: number, cells: number): 
 }
 
 function sendSample(touch: boolean, x: number, y: number, rawX: number, rawY: number): void {
-    serial.writeLine("" + input.runningTime() + "," + x + "," + y + "," + (touch ? 1 : 0) + "," + rawX + "," + rawY)
+    sendSampleAt(input.runningTime(), touch, x, y, rawX, rawY)
+}
+
+function sendSampleAt(time: number, touch: boolean, x: number, y: number, rawX: number, rawY: number): void {
+    serial.writeLine("" + time + "," + x + "," + y + "," + (touch ? 1 : 0) + "," + rawX + "," + rawY)
+}
+
+function interpolateInteger(start: number, end: number, step: number, steps: number): number {
+    const numerator = (end - start) * step
+    const rounding = numerator >= 0 ? Math.idiv(steps, 2) : -Math.idiv(steps, 2)
+    return start + Math.idiv(numerator + rounding, steps)
+}
+
+function sendInterpolatedSamples(startTime: number, startX: number, startY: number, startRawX: number, startRawY: number,
+    endTime: number, endX: number, endY: number, endRawX: number, endRawY: number): void {
+    const steps = Math.max(Math.abs(endX - startX), Math.abs(endY - startY))
+    if (steps <= 0) {
+        sendSampleAt(endTime, true, endX, endY, endRawX, endRawY)
+        return
+    }
+    for (let step = 1; step <= steps; step++) {
+        sendSampleAt(
+            interpolateInteger(startTime, endTime, step, steps),
+            true,
+            interpolateInteger(startX, endX, step, steps),
+            interpolateInteger(startY, endY, step, steps),
+            interpolateInteger(startRawX, endRawX, step, steps),
+            interpolateInteger(startRawY, endRawY, step, steps)
+        )
+    }
 }
 
 let drawing = pins.createBuffer(PANEL_WIDTH * PANEL_HEIGHT)
@@ -73,7 +133,14 @@ let writing = false
 let lastTouchTime = 0
 let lastX = -1
 let lastY = -1
+let lastRawX = -1
+let lastRawY = -1
 let touchedSamples = 0
+let filteredRawX = -1
+let filteredRawY = -1
+let touchOnCount = 0
+let touchOffCount = 0
+let stableTouch = false
 
 function setPixel(x: number, y: number, value: number): void {
     if (x < 0 || x >= PANEL_WIDTH || y < 0 || y >= PANEL_HEIGHT) return
@@ -155,6 +222,8 @@ function sendModelBitmap(now: number, bitmap: Buffer): void {
 function beginCharacter(now: number): void {
     drawing = pins.createBuffer(PANEL_WIDTH * PANEL_HEIGHT)
     writing = true; touchedSamples = 0; lastX = -1; lastY = -1
+    lastRawX = -1; lastRawY = -1
+    filteredRawX = -1; filteredRawY = -1
     basic.clearScreen()
     serial.writeLine("#start," + now)
 }
@@ -187,24 +256,49 @@ let lastIdleReport = 0
 
 basic.forever(function () {
     const now = input.runningTime()
-    if (detectTouch()) {
-        const rawX = readRawX()
-        const rawY = readRawY()
+    const detected = detectTouch()
+    if (detected) {
+        touchOffCount = 0
+        if (touchOnCount < TOUCH_ON_SAMPLES) touchOnCount += 1
+        if (!stableTouch && touchOnCount >= TOUCH_ON_SAMPLES) stableTouch = true
+    } else {
+        touchOnCount = 0
+        if (touchOffCount < TOUCH_OFF_SAMPLES) touchOffCount += 1
+        if (stableTouch && touchOffCount >= TOUCH_OFF_SAMPLES) stableTouch = false
+    }
+
+    if (detected && stableTouch) {
+        if (!writing) beginCharacter(now)
+        filteredRawX = smoothRaw(filteredRawX, readRawX())
+        filteredRawY = smoothRaw(filteredRawY, readRawY())
+        const rawX = filteredRawX
+        const rawY = filteredRawY
         const x = mapCell(rawX, X_RAW_MIN, X_RAW_MAX, PANEL_WIDTH)
         const y = mapCell(rawY, Y_RAW_MIN, Y_RAW_MAX, PANEL_HEIGHT)
-        if (!writing) beginCharacter(now)
-        sendSample(true, x, y, rawX, rawY)
-        if (lastX >= 0 && now - lastTouchTime <= STROKE_BREAK_MS) drawLine(lastX, lastY, x, y)
-        else plotPoint(x, y)
-        lastX = x; lastY = y; lastTouchTime = now; touchedSamples += 1
+        if (lastX >= 0 && lastRawX >= 0 && now - lastTouchTime <= STROKE_BREAK_MS) {
+            drawLine(lastX, lastY, x, y)
+            sendInterpolatedSamples(lastTouchTime, lastX, lastY, lastRawX, lastRawY, now, x, y, rawX, rawY)
+        } else {
+            plotPoint(x, y)
+            sendSampleAt(now, true, x, y, rawX, rawY)
+        }
+        lastX = x; lastY = y; lastRawX = rawX; lastRawY = rawY; lastTouchTime = now; touchedSamples += 1
         basic.pause(TOUCH_SCAN_PAUSE_MS)
-    } else {
-        if (writing && now - lastTouchTime > STROKE_BREAK_MS) { lastX = -1; lastY = -1 }
+    } else if (!stableTouch) {
+        if (writing && now - lastTouchTime > STROKE_BREAK_MS) {
+            lastX = -1; lastY = -1
+            lastRawX = -1; lastRawY = -1
+            filteredRawX = -1; filteredRawY = -1
+        }
         if (writing && now - lastTouchTime >= CHARACTER_END_MS) finishCharacter(now)
         if (now - lastIdleReport >= IDLE_REPORT_MS) {
             sendSample(false, 0, 0, 0, 0)
             lastIdleReport = now
         }
+        basic.pause(1)
+    } else {
+        // Ignore one or two missing touch detections without sampling an
+        // electrically floating panel or breaking the current stroke.
         basic.pause(1)
     }
 })
