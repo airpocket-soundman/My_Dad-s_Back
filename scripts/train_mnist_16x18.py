@@ -360,8 +360,8 @@ namespace Mnist16x18 {{
     const HIDDEN_DENOMINATOR = {int(quantized["hidden_denominator"])}
 
     // pixels must contain 18 rows x 16 columns in row-major order, values 0..255.
-    export function classify(pixels: Buffer): number {{
-        if (pixels.length != INPUTS) return -1
+    export function probabilities(pixels: Buffer): Buffer {{
+        if (pixels.length != INPUTS) return pins.createBuffer(0)
         const hidden = pins.createBuffer(HIDDEN)
         for (let h = 0; h < HIDDEN; h++) {{
             let accumulator = B1[h]
@@ -385,10 +385,42 @@ namespace Mnist16x18 {{
                 if (weight >= 128) weight -= 256
                 score += hidden[h] * weight
             }}
-            if (score > bestScore) {{
-                bestScore = score
-                bestClass = digit
+            if (score > bestScore) {{ bestScore = score; bestClass = digit }}
+        }}
+        const result = pins.createBuffer(10)
+        let weightSum = 0
+        for (let digit = 0; digit < 10; digit++) {{
+            let score = B2[digit]
+            for (let h = 0; h < HIDDEN; h++) {{
+                let weight = W2[h * 10 + digit]
+                if (weight >= 128) weight -= 256
+                score += hidden[h] * weight
             }}
+            const weight = Math.idiv(100000, 100 + Math.idiv(bestScore - score, 12))
+            weightSum += weight
+        }}
+        let total = 0
+        for (let digit = 0; digit < 10; digit++) {{
+            let score = B2[digit]
+            for (let h = 0; h < HIDDEN; h++) {{
+                let weight = W2[h * 10 + digit]
+                if (weight >= 128) weight -= 256
+                score += hidden[h] * weight
+            }}
+            const weight = Math.idiv(100000, 100 + Math.idiv(bestScore - score, 12))
+            const value = Math.idiv(weight * 100 + Math.idiv(weightSum, 2), weightSum)
+            result[digit] = value
+            total += value
+        }}
+        result[bestClass] += 100 - total
+        return result
+    }}
+
+    export function classify(pixels: Buffer): number {{
+        const values = probabilities(pixels)
+        let bestClass = 0
+        for (let digit = 1; digit < 10; digit++) {{
+            if (values[digit] > values[bestClass]) bestClass = digit
         }}
         return bestClass
     }}

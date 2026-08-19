@@ -167,7 +167,15 @@ function finishCharacter(now: number): void {
     }
     const modelBitmap = normalizeDrawing()
     sendModelBitmap(now, modelBitmap)
-    const result = Mnist16x18.classify(modelBitmap)
+    const probabilities = Mnist16x18.probabilities(modelBitmap)
+    let result = 0
+    let probabilityLine = "#prob," + now
+    for (let digit = 0; digit < 10; digit++) {
+        probabilityLine += "," + probabilities[digit]
+        if (probabilities[digit] > probabilities[result]) result = digit
+    }
+    serial.writeLine(probabilityLine)
+    // Keep #result so older monitor versions can still receive this firmware.
     serial.writeLine("#result," + now + "," + result)
     basic.showNumber(result)
 }

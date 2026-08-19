@@ -9,6 +9,7 @@ type Speaker = "むすめ" | "お父さん";
 type GamePhase = "prompt" | "drawing" | "thinking" | "answer" | "reveal" | "handoff";
 type TouchSample = { time: number; x: number | null; y: number | null; touch: boolean; rawX: number | null; rawY: number | null };
 type PendingBitmap = { time: number; rows: Array<number[] | null> };
+type PendingProbabilities = { time: number; values: number[] };
 type SerialPortLike = { readable: ReadableStream<Uint8Array> | null; open(options: { baudRate: number }): Promise<void>; close(): Promise<void> };
 type SerialNavigator = Navigator & { serial?: { requestPort(): Promise<SerialPortLike> } };
 
@@ -59,14 +60,25 @@ function parseLine(line: string): TouchSample | null {
   return { time: Number(fields[0]), x: touch ? Number(fields[1]) : null, y: touch ? Number(fields[2]) : null, touch, rawX: fields[4] ? Number(fields[4]) : null, rawY: fields[5] ? Number(fields[5]) : null };
 }
 
-function guessLine(who: Speaker, result: number, confidence: number, current: string) {
+function rankedProbabilities(probabilities: number[]) {
+  return probabilities.map((probability, digit) => ({ digit, probability })).sort((a, b) => b.probability - a.probability);
+}
+
+function guessLine(who: Speaker, probabilities: number[], current: string) {
+  const [top, second] = rankedProbabilities(probabilities);
+  const result = top.digit, confidence = top.probability, margin = top.probability - second.probability;
   const confident = who === "お父さん"
-    ? [`${result}！`, `たぶん${result}だと思う！`, `${result}じゃないかな？`, `わかった、答えは${result}！`, `これは${result}で間違いない！`, `お父さんの答えは${result}です！`, `自信あり。${result}！`, `この形は${result}だね`, `ひらめいた！ ${result}だ！`, `答えはズバリ、${result}！`, `${result}に決めた！`, `間違いなく${result}でしょう！`]
-    : [`${result}だと思う！`, `わかった、${result}！`, `たぶん${result}かな？`, `答えは${result}です！`, `これはきっと${result}！`, `${result}で決まり！`, `自信あるよ、${result}！`, `この形は${result}だよね`, `ひらめいた、${result}！`, `ズバリ、${result}です！`, `わたしは${result}にする！`, `絶対${result}だと思う！`];
+    ? [`${result}！ 自信まんまんだよ！`, `これは${result}で間違いない！`, `わかった、答えは${result}！`, `お父さんの答えは${result}です！`, `自信あり。${result}！`, `この形は${result}だね`, `ひらめいた！ ${result}だ！`, `答えはズバリ、${result}！`, `${result}に決めた！`, `間違いなく${result}でしょう！`]
+    : [`${result}！ 自信まんまん！`, `わかった、${result}！`, `答えは${result}です！`, `これはきっと${result}！`, `${result}で決まり！`, `自信あるよ、${result}！`, `この形は${result}だよね`, `ひらめいた、${result}！`, `ズバリ、${result}です！`, `絶対${result}だと思う！`];
   const unsure = who === "お父さん"
     ? [`う〜ん、${result}かな？`, `${result}だと思うけど……`, `たぶん${result}！`, `${result}かもしれないなあ`, `${result}かな、ちょっと自信ないけど`, `${result}……でどうだ！`, `${result}のような気がするなあ`, `迷うけど${result}にしよう`, `もしかすると${result}かな`, `自信は半分、答えは${result}`, `${result}だったらいいなあ`, `ええい、${result}で勝負！`]
     : [`えっと、${result}かな？`, `たぶん${result}だと思う`, `${result}かも！`, `自信ないけど${result}！`, `${result}……かなあ？`, `迷ったけど${result}にする！`, `${result}のような気がする`, `うーん、${result}にしてみる`, `もしかして${result}かな？`, `自信はないけど答えは${result}`, `${result}だったらいいな`, `よし、${result}で勝負！`];
-  return pickLine(confidence > .82 ? confident : unsure, current);
+  const ambiguous = who === "お父さん"
+    ? [`${result}かな、${second.digit}かな……たぶん${result}！`, `${result}と${second.digit}で迷うなあ。${result}にする！`, `${second.digit}にも感じるけど、答えは${result}！`, `うーん、${result}か${second.digit}。ええい、${result}！`, `最初は${second.digit}かと思ったけど、${result}で勝負！`]
+    : [`${result}かな、${second.digit}かな……たぶん${result}！`, `${result}と${second.digit}で迷っちゃう。${result}にする！`, `${second.digit}にも思えるけど、答えは${result}！`, `うーん、${result}か${second.digit}。よし、${result}！`, `最初は${second.digit}かなと思ったけど、${result}で勝負！`];
+  if (confidence >= .75 && margin >= .35) return pickLine(confident, current);
+  if (confidence < .55 || margin < .20) return pickLine(ambiguous, current);
+  return pickLine(unsure, current);
 }
 
 function speak(text: string) {
@@ -87,6 +99,7 @@ export function TouchMonitor() {
   const [line, setLine] = useState(daughterPrompts[0]);
   const [lineSpeaker, setLineSpeaker] = useState<Speaker>("むすめ");
   const [microbitResult, setMicrobitResult] = useState<number | null>(null);
+  const [microbitProbabilities, setMicrobitProbabilities] = useState<number[] | null>(null);
   const [pcResult, setPcResult] = useState<number | null>(null);
   const [pcConfidence, setPcConfidence] = useState<number | null>(null);
   const [score, setScore] = useState({ correct: 0, total: 0 });
@@ -97,6 +110,7 @@ export function TouchMonitor() {
   const readerRef = useRef<ReadableStreamDefaultReader<Uint8Array> | null>(null);
   const demoTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingBitmapRef = useRef<PendingBitmap | null>(null);
+  const pendingProbabilitiesRef = useRef<PendingProbabilities | null>(null);
   const intensityRef = useRef(new Float64Array(CELL_COUNT));
   const lastSeenRef = useRef(new Float64Array(CELL_COUNT));
   const rafRef = useRef<number | null>(null);
@@ -117,9 +131,10 @@ export function TouchMonitor() {
     intensityRef.current[index] = 1; lastSeenRef.current[index] = performance.now(); setPhase("drawing");
   }, []);
 
-  const finishRound = useCallback(async (microResult: number, pixels: number[]) => {
+  const finishRound = useCallback(async (microResult: number, pixels: number[], probabilities?: number[]) => {
     const responder: Speaker = speaker === "むすめ" ? "お父さん" : "むすめ";
-    setPhase("thinking"); setMicrobitResult(microResult); say(pickLine(thinkingLines[responder], line), responder);
+    const distribution = probabilities?.length === 10 ? probabilities : Array.from({ length: 10 }, (_, digit) => digit === microResult ? 1 : 0);
+    setPhase("thinking"); setMicrobitResult(microResult); setMicrobitProbabilities(distribution); say(pickLine(thinkingLines[responder], line), responder);
     let pc = { digit: microResult, confidence: 0 };
     try { pc = await classifyOnPc(pixels, pcModel); } catch {}
     setPcModelUsed(pcModel);
@@ -129,7 +144,7 @@ export function TouchMonitor() {
 
   const advanceDialogue = useCallback(() => {
     const responder: Speaker = speaker === "むすめ" ? "お父さん" : "むすめ";
-    if (phase === "thinking" && microbitResult !== null) { setPhase("answer"); say(guessLine(responder, microbitResult, pcConfidence ?? 0, line), responder); return; }
+    if (phase === "thinking" && microbitResult !== null && microbitProbabilities) { setPhase("answer"); say(guessLine(responder, microbitProbabilities, line), responder); return; }
     if (phase === "answer" && microbitResult !== null && pcResult !== null) {
       const correct = microbitResult === pcResult;
       setPhase("reveal"); setScore((value) => ({ correct: value.correct + (correct ? 1 : 0), total: value.total + 1 }));
@@ -143,13 +158,13 @@ export function TouchMonitor() {
         setRound(1); setSpeaker(nextSpeaker); setPhase("handoff"); clearDots();
         say(pickLine(nextSpeaker === "お父さん" ? handoffToFather : handoffToDaughter, line), speaker);
       } else {
-        setRound(nextRound); setPhase("prompt"); setMicrobitResult(null); setPcResult(null); setPcConfidence(null); clearDots();
+        setRound(nextRound); setPhase("prompt"); setMicrobitResult(null); setMicrobitProbabilities(null); setPcResult(null); setPcConfidence(null); clearDots();
         say(pickLine(speaker === "むすめ" ? daughterPrompts : fatherPrompts, line), speaker);
       }
       return;
     }
-    if (phase === "handoff") { setPhase("prompt"); setMicrobitResult(null); setPcResult(null); setPcConfidence(null); say(pickLine(speaker === "むすめ" ? daughterPrompts : fatherPrompts, line), speaker); }
-  }, [clearDots, line, microbitResult, pcConfidence, pcResult, phase, round, say, speaker]);
+    if (phase === "handoff") { setPhase("prompt"); setMicrobitResult(null); setMicrobitProbabilities(null); setPcResult(null); setPcConfidence(null); say(pickLine(speaker === "むすめ" ? daughterPrompts : fatherPrompts, line), speaker); }
+  }, [clearDots, line, microbitProbabilities, microbitResult, pcResult, phase, round, say, speaker]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => { if (event.code === "Space" && !event.repeat) { event.preventDefault(); advanceDialogue(); } };
@@ -179,15 +194,19 @@ export function TouchMonitor() {
             const { value, done } = await reader.read(); if (done) break;
             pending += decoder.decode(value, { stream: true }); const lines = pending.split(/\r?\n/); pending = lines.pop() ?? "";
             for (const serialLine of lines) {
-              if (serialLine.startsWith("#start,")) { clearDots(); setMicrobitResult(null); setPcResult(null); setPhase("drawing"); }
+              if (serialLine.startsWith("#start,")) { clearDots(); setMicrobitResult(null); setMicrobitProbabilities(null); setPcResult(null); setPhase("drawing"); }
               else if (serialLine.startsWith("#bitmap,")) { pendingBitmapRef.current = { time: Number(serialLine.split(",")[1]), rows: Array.from({ length: HEIGHT }, () => null) }; }
               else if (serialLine.startsWith("#bitmap-row,")) {
                 const [, timeText, yText, hex = ""] = serialLine.split(","); const bitmap = pendingBitmapRef.current, time = Number(timeText), y = Number(yText);
                 if (bitmap?.time === time && y >= 0 && y < HEIGHT && /^[0-9a-fA-F]{32}$/.test(hex)) bitmap.rows[y] = Array.from({ length: WIDTH }, (_, x) => Number.parseInt(hex.slice(x * 2, x * 2 + 2), 16));
+              } else if (serialLine.startsWith("#prob,")) {
+                const fields = serialLine.split(","), time = Number(fields[1]), raw = fields.slice(2, 12).map(Number), sum = raw.reduce((total, value) => total + value, 0);
+                if (raw.length === 10 && raw.every((value) => Number.isFinite(value) && value >= 0) && sum > 0) pendingProbabilitiesRef.current = { time, values: raw.map((value) => value / sum) };
               } else if (serialLine.startsWith("#result,")) {
                 const [, timeText, resultText] = serialLine.split(","), bitmap = pendingBitmapRef.current, result = Number(resultText);
                 const pixels = bitmap?.time === Number(timeText) && bitmap.rows.every(Boolean) ? bitmap.rows.flatMap((row) => row as number[]) : Array.from(intensityRef.current, (value) => Math.round(value * 255));
-                if (Number.isInteger(result) && result >= 0 && result <= 9) void finishRound(result, pixels); pendingBitmapRef.current = null;
+                const probabilityFrame = pendingProbabilitiesRef.current, probabilities = probabilityFrame?.time === Number(timeText) ? probabilityFrame.values : undefined;
+                if (Number.isInteger(result) && result >= 0 && result <= 9) void finishRound(result, pixels, probabilities); pendingBitmapRef.current = null; pendingProbabilitiesRef.current = null;
               } else { const sample = parseLine(serialLine); if (sample) acceptSample(sample); }
             }
           }
@@ -199,7 +218,7 @@ export function TouchMonitor() {
   };
 
   const playDemo = async () => {
-    await disconnect(); clearDots(); setConnection("demo"); setPhase("drawing"); setMicrobitResult(null); setPcResult(null);
+    await disconnect(); clearDots(); setConnection("demo"); setPhase("drawing"); setMicrobitResult(null); setMicrobitProbabilities(null); setPcResult(null);
     const digit = [3, 6, 2, 8][(score.total + round) % 4];
     const paths: Record<number, Array<[number, number]>> = {
       2:[[4,3],[6,2],[9,2],[11,4],[10,7],[8,9],[6,11],[4,14],[7,15],[10,15],[12,15]],
@@ -210,7 +229,7 @@ export function TouchMonitor() {
     const points = paths[digit]; let index = 0;
     const tick = () => {
       if (index < points.length) { const [x,y] = points[index++]; acceptSample({ time:performance.now(),x,y,touch:true,rawX:null,rawY:null }); demoTimerRef.current = window.setTimeout(tick, 90); }
-      else { const pixels = Array.from({ length:CELL_COUNT }, () => 0); points.forEach(([x,y]) => { pixels[y*WIDTH+x] = 255; }); demoTimerRef.current = window.setTimeout(() => { void finishRound(digit,pixels); },700); }
+      else { const pixels = Array.from({ length:CELL_COUNT }, () => 0); points.forEach(([x,y]) => { pixels[y*WIDTH+x] = 255; }); const second = digit === 3 ? 6 : digit === 6 ? 3 : (digit + 1) % 10; const confidence = score.total % 3 === 0 ? .48 : score.total % 3 === 1 ? .67 : .91; const probabilities = Array.from({ length:10 }, () => (1-confidence-(confidence < .55 ? .36 : .06))/8); probabilities[digit]=confidence; probabilities[second]=confidence < .55 ? .36 : .06; demoTimerRef.current = window.setTimeout(() => { void finishRound(digit,pixels,probabilities); },700); }
     }; tick();
   };
 
@@ -222,7 +241,7 @@ export function TouchMonitor() {
   return <main className={`game-shell${canAdvance ? " can-advance" : ""}`} onClick={canAdvance ? advanceDialogue : undefined}>
     <header className="game-header"><div><p className="game-mark">MY DAD&apos;S BACK</p><h1>{isFatherBack ? "おとうさんのせなか" : "むすめのせなか"}</h1></div><div className="game-tools"><span className={`connection-badge state-${connection}`}><i />{status}</span><button className="sound-button" onClick={() => setSoundOn((value) => !value)} aria-pressed={soundOn}>{soundOn ? "声 ON" : "声 OFF"}</button></div></header>
     <section className="play-stage" aria-label="背中に数字を書くゲーム"><div className="portrait-wrap"><img src={isFatherBack ? "/characters/papa.png" : "/characters/sweetie.png"} alt={isFatherBack ? "お父さんの後ろ姿" : "娘の後ろ姿"} /><div className={`touch-overlay ${isFatherBack ? "father-zone" : "daughter-zone"}${phase === "thinking" ? " is-thinking" : ""}`} aria-label="タッチ入力表示領域">{dots.map((dot) => <span key={dot.index} style={{ opacity:dot.opacity,transform:`scale(${.55+dot.opacity*.7})` }} />)}{phase === "thinking" && <div className="thinking-ripple"><b/><b/><b/></div>}</div></div><aside className="round-card"><span>ROUND</span><strong>{round}</strong><small>/ {TURN_LENGTH}</small><div className="score-line">お父さんの正解　<b>{score.correct}</b> / {score.total}</div></aside></section>
-    <section className={`speech-card speaker-${lineSpeaker === "むすめ" ? "daughter" : "father"}`} aria-live="polite"><div className="speaker-icon">{lineSpeaker === "むすめ" ? "娘" : "父"}</div><div><p>{line}</p>{canAdvance && <small className="advance-hint">タップ または スペースキー</small>}</div>{phase === "reveal" && <div className="answer-chip"><span>{pcModelUsed === "high" ? "高精度判定" : "標準判定"}</span><b>{pcResult}</b><small>{pcConfidence !== null ? `${Math.round(pcConfidence*100)}%` : ""}</small></div>}{phase === "answer" && <div className="answer-chip dad"><span>micro:bit</span><b>{microbitResult}</b></div>}</section>
+    <section className={`speech-card speaker-${lineSpeaker === "むすめ" ? "daughter" : "father"}`} aria-live="polite"><div className="speaker-icon">{lineSpeaker === "むすめ" ? "娘" : "父"}</div><div><p>{line}</p>{canAdvance && <small className="advance-hint">タップ または スペースキー</small>}</div>{phase === "reveal" && <div className="answer-chip"><span>{pcModelUsed === "high" ? "高精度判定" : "標準判定"}</span><b>{pcResult}</b><small>{pcConfidence !== null ? `${Math.round(pcConfidence*100)}%` : ""}</small></div>}{phase === "answer" && microbitProbabilities && (() => { const [top, second] = rankedProbabilities(microbitProbabilities); return <div className="answer-chip dad"><span>micro:bit</span><b>{top.digit}</b><small>{Math.round(top.probability*100)}%／次 {second.digit}: {Math.round(second.probability*100)}%</small></div>; })()}</section>
     <nav className="game-controls" aria-label="ゲーム操作" onClick={(event) => event.stopPropagation()}><button className="connect-button" onClick={connection === "connected" ? disconnect : connect} disabled={connection === "connecting"}>{connection === "connected" ? "micro:bitを切断" : "micro:bitを接続"}</button><button className="demo-button" onClick={playDemo}>デモで遊ぶ</button><label className="model-picker"><span>正解モデル</span><select value={pcModel} onChange={(event) => setPcModel(event.target.value as PcModelMode)}><option value="high">高精度 97.82%</option><option value="standard">標準 97.33%</option></select></label>{!serialSupported && <p>実機接続はデスクトップ版Chrome / Edgeで利用できます。</p>}{error && <p className="game-error">{error}</p>}</nav>
   </main>;
 }

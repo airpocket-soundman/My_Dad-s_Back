@@ -31,7 +31,7 @@ npm run dev
 3. ChromeまたはEdgeでゲーム画面を開く。
 4. 「micro:bitを接続」を押し、表示されたmicro:bitを選択する。
 
-シリアル形式は `time_ms,x,y,touch,raw_x,raw_y` のCSV。推論終了時は、モデル入力と結果を `#bitmap`、`#bitmap-row`、`#result` 行で受信する。
+シリアル形式は `time_ms,x,y,touch,raw_x,raw_y` のCSV。推論終了時は、モデル入力を `#bitmap`、`#bitmap-row` で受信し、続けて `#prob,time_ms,p0,p1,...,p9` で0〜9の確率（合計100の整数）、互換用の `#result,time_ms,digit` を受信する。画面は確率1位と2位の差から自信度を判断し、迷っているときは2番手の数字もセリフに含める。
 
 ## 正解モデル
 
