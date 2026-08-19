@@ -4,6 +4,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { classifyOnPc, type PcModelMode } from "./pc-mnist";
 
 const WIDTH = 16, HEIGHT = 18, CELL_COUNT = WIDTH * HEIGHT, TURN_LENGTH = 3, FADE_MS = 3000;
+const FATHER_PORTRAITS = ["/characters/papa.png", "/characters/papa2.png", "/characters/papa3.png", "/characters/papa4.png"];
+const DAUGHTER_PORTRAITS = ["/characters/sweetie.png", "/characters/sweetie2.png", "/characters/sweetie3.png", "/characters/sweetie4.png", "/characters/sweetie5.png", "/characters/sweetie6.png", "/characters/sweetie7.png"];
 type ConnectionState = "idle" | "connecting" | "connected" | "demo" | "error";
 type Speaker = "むすめ" | "お父さん";
 type GamePhase = "prompt" | "drawing" | "thinking" | "answer" | "reveal" | "handoff";
@@ -106,6 +108,7 @@ export function TouchMonitor() {
   const [soundOn, setSoundOn] = useState(false);
   const [pcModel, setPcModel] = useState<PcModelMode>("high");
   const [pcModelUsed, setPcModelUsed] = useState<PcModelMode>("high");
+  const [portraits, setPortraits] = useState({ father: FATHER_PORTRAITS[0], daughter: DAUGHTER_PORTRAITS[0] });
   const portRef = useRef<SerialPortLike | null>(null);
   const readerRef = useRef<ReadableStreamDefaultReader<Uint8Array> | null>(null);
   const demoTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -117,6 +120,12 @@ export function TouchMonitor() {
   const serialActiveRef = useRef(false);
 
   useEffect(() => { setSerialSupported(Boolean((navigator as SerialNavigator).serial)); }, []);
+  useEffect(() => {
+    setPortraits({
+      father: FATHER_PORTRAITS[Math.floor(Math.random() * FATHER_PORTRAITS.length)],
+      daughter: DAUGHTER_PORTRAITS[Math.floor(Math.random() * DAUGHTER_PORTRAITS.length)],
+    });
+  }, []);
   useEffect(() => {
     let active = true;
     const animate = () => { if (active) { setFrame((value) => value + 1); rafRef.current = requestAnimationFrame(animate); } };
@@ -240,7 +249,7 @@ export function TouchMonitor() {
 
   return <main className={`game-shell${canAdvance ? " can-advance" : ""}`} onClick={canAdvance ? advanceDialogue : undefined}>
     <header className="game-header"><div><p className="game-mark">MY DAD&apos;S BACK</p><h1>{isFatherBack ? "おとうさんのせなか" : "むすめのせなか"}</h1></div><div className="game-tools"><span className={`connection-badge state-${connection}`}><i />{status}</span><button className="sound-button" onClick={() => setSoundOn((value) => !value)} aria-pressed={soundOn}>{soundOn ? "声 ON" : "声 OFF"}</button></div></header>
-    <section className="play-stage" aria-label="背中に数字を書くゲーム"><div className="portrait-wrap"><img src={isFatherBack ? "/characters/papa.png" : "/characters/sweetie.png"} alt={isFatherBack ? "お父さんの後ろ姿" : "娘の後ろ姿"} /><div className={`touch-overlay ${isFatherBack ? "father-zone" : "daughter-zone"}${phase === "thinking" ? " is-thinking" : ""}`} aria-label="タッチ入力表示領域">{dots.map((dot) => <span key={dot.index} style={{ opacity:dot.opacity,transform:`scale(${.55+dot.opacity*.7})` }} />)}{phase === "thinking" && <div className="thinking-ripple"><b/><b/><b/></div>}</div></div><aside className="round-card"><span>ROUND</span><strong>{round}</strong><small>/ {TURN_LENGTH}</small><div className="score-line">お父さんの正解　<b>{score.correct}</b> / {score.total}</div></aside></section>
+    <section className="play-stage" aria-label="背中に数字を書くゲーム"><div className="portrait-wrap"><img src={isFatherBack ? portraits.father : portraits.daughter} alt={isFatherBack ? "お父さんの後ろ姿" : "娘の後ろ姿"} /><div className={`touch-overlay ${isFatherBack ? "father-zone" : "daughter-zone"}${phase === "thinking" ? " is-thinking" : ""}`} aria-label="タッチ入力表示領域">{dots.map((dot) => <span key={dot.index} style={{ opacity:dot.opacity,transform:`scale(${.55+dot.opacity*.7})` }} />)}{phase === "thinking" && <div className="thinking-ripple"><b/><b/><b/></div>}</div></div><aside className="round-card"><span>ROUND</span><strong>{round}</strong><small>/ {TURN_LENGTH}</small><div className="score-line">お父さんの正解　<b>{score.correct}</b> / {score.total}</div></aside></section>
     <section className={`speech-card speaker-${lineSpeaker === "むすめ" ? "daughter" : "father"}`} aria-live="polite"><div className="speaker-icon">{lineSpeaker === "むすめ" ? "娘" : "父"}</div><div><p>{line}</p>{canAdvance && <small className="advance-hint">タップ または スペースキー</small>}</div>{phase === "reveal" && <div className="answer-chip"><span>{pcModelUsed === "high" ? "高精度判定" : "標準判定"}</span><b>{pcResult}</b><small>{pcConfidence !== null ? `${Math.round(pcConfidence*100)}%` : ""}</small></div>}{phase === "answer" && microbitProbabilities && (() => { const [top, second] = rankedProbabilities(microbitProbabilities); return <div className="answer-chip dad"><span>micro:bit</span><b>{top.digit}</b><small>{Math.round(top.probability*100)}%／次 {second.digit}: {Math.round(second.probability*100)}%</small></div>; })()}</section>
     <nav className="game-controls" aria-label="ゲーム操作" onClick={(event) => event.stopPropagation()}><button className="connect-button" onClick={connection === "connected" ? disconnect : connect} disabled={connection === "connecting"}>{connection === "connected" ? "micro:bitを切断" : "micro:bitを接続"}</button><button className="demo-button" onClick={playDemo}>デモで遊ぶ</button><label className="model-picker"><span>正解モデル</span><select value={pcModel} onChange={(event) => setPcModel(event.target.value as PcModelMode)}><option value="high">高精度 97.82%</option><option value="standard">標準 97.33%</option></select></label>{!serialSupported && <p>実機接続はデスクトップ版Chrome / Edgeで利用できます。</p>}{error && <p className="game-error">{error}</p>}</nav>
   </main>;
