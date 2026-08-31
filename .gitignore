@@ -12,3 +12,8 @@ firmware/touch-panel-test/pxt_modules/
 firmware/touch-panel-test/built/
 firmware/touch-panel-test/package-lock.json
 firmware/touch-panel-test/tsconfig.json
+firmware/touch-panel-test-binary/node_modules/
+firmware/touch-panel-test-binary/pxt_modules/
+firmware/touch-panel-test-binary/built/
+firmware/touch-panel-test-binary/package-lock.json
+firmware/touch-panel-test-binary/tsconfig.json

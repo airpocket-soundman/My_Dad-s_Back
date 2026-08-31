@@ -1,0 +1,14 @@
+{
+    "name": "touch-panel-test-binary-thin",
+    "version": "0.1.0",
+    "description": "Binary one-cell-wide 16x18 touch panel MNIST test for micro:bit V2",
+    "dependencies": {
+        "core": "*",
+        "microphone": "*"
+    },
+    "files": [
+        "model.ts",
+        "main.ts"
+    ],
+    "preferredEditor": "tsprj"
+}

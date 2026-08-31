@@ -1,10 +1,11 @@
 const INPUTS = 16 * 18;
-export type PcModelMode = "standard" | "high";
+export type PcModelMode = "standard" | "high" | "binary";
 type Layer = { weights: Float32Array; bias: Float32Array; inputs: number; outputs: number };
 
 const configurations: Record<PcModelMode, { url: string; sizes: number[] }> = {
   standard: { url: "/models/mnist-float32.bin", sizes: [INPUTS, 64, 10] },
   high: { url: "/models/mnist-high-accuracy.bin", sizes: [INPUTS, 256, 128, 10] },
+  binary: { url: "/models/mnist-binary-thin-high-accuracy.bin", sizes: [INPUTS, 256, 128, 10] },
 };
 const modelPromises = new Map<PcModelMode, Promise<Layer[]>>();
 
