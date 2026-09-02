@@ -1,19 +1,18 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import Link from "next/link";
 import { classifyOnPc, type PcModelMode } from "./pc-mnist";
+import { useSerial } from "./serial-context";
 
 const WIDTH = 16, HEIGHT = 18, CELL_COUNT = WIDTH * HEIGHT, TURN_LENGTH = 3, FADE_MS = 3000, AUTO_ADVANCE_MS = 2500;
 const FATHER_PORTRAITS = ["/characters/papa.png", "/characters/papa2.png", "/characters/papa3.png", "/characters/papa4.png"];
 const DAUGHTER_PORTRAITS = ["/characters/sweetie.png", "/characters/sweetie2.png", "/characters/sweetie3.png", "/characters/sweetie4.png", "/characters/sweetie5.png", "/characters/sweetie6.png", "/characters/sweetie7.png"];
-type ConnectionState = "idle" | "connecting" | "connected" | "demo" | "error";
 type Speaker = "むすめ" | "お父さん";
 type GamePhase = "prompt" | "drawing" | "thinking" | "answer" | "reveal" | "handoff";
 type TouchSample = { time: number; x: number | null; y: number | null; touch: boolean; rawX: number | null; rawY: number | null };
 type PendingBitmap = { time: number; rows: Array<number[] | null> };
 type PendingProbabilities = { time: number; values: number[] };
-type SerialPortLike = { readable: ReadableStream<Uint8Array> | null; open(options: { baudRate: number }): Promise<void>; close(): Promise<void> };
-type SerialNavigator = Navigator & { serial?: { requestPort(): Promise<SerialPortLike> } };
 
 const daughterPrompts = [
   "書いた数字を当ててね〜", "どの数字かわかる？", "これは何の数字でしょうか？", "よーく背中を感じてね！",
@@ -97,10 +96,9 @@ function pcModelLabel(mode: PcModelMode) {
 }
 
 export function TouchMonitor() {
-  const [connection, setConnection] = useState<ConnectionState>("idle");
-  const [serialSupported, setSerialSupported] = useState(true);
-  const [error, setError] = useState("");
-  const [frame, setFrame] = useState(0);
+  const { connection, serialSupported, error, connect, disconnect, subscribe } = useSerial();
+  const [demoActive, setDemoActive] = useState(false);
+  const [dots, setDots] = useState(() => Array.from({ length: CELL_COUNT }, (_, index) => ({ index, opacity: 0 })));
   const [speaker, setSpeaker] = useState<Speaker>("むすめ");
   const [phase, setPhase] = useState<GamePhase>("prompt");
   const [round, setRound] = useState(1);
@@ -117,33 +115,35 @@ export function TouchMonitor() {
   const [pcModel, setPcModel] = useState<PcModelMode>("high");
   const [pcModelUsed, setPcModelUsed] = useState<PcModelMode>("high");
   const [portraits, setPortraits] = useState({ father: FATHER_PORTRAITS[0], daughter: DAUGHTER_PORTRAITS[0] });
-  const portRef = useRef<SerialPortLike | null>(null);
-  const readerRef = useRef<ReadableStreamDefaultReader<Uint8Array> | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const cameraStreamRef = useRef<MediaStream | null>(null);
-  const demoTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const demoTimerRef = useRef<number | null>(null);
   const pendingBitmapRef = useRef<PendingBitmap | null>(null);
   const pendingProbabilitiesRef = useRef<PendingProbabilities | null>(null);
   const intensityRef = useRef(new Float64Array(CELL_COUNT));
   const lastSeenRef = useRef(new Float64Array(CELL_COUNT));
   const rafRef = useRef<number | null>(null);
-  const serialActiveRef = useRef(false);
-
-  useEffect(() => { setSerialSupported(Boolean((navigator as SerialNavigator).serial)); }, []);
-  useEffect(() => {
-    setPortraits({
-      father: FATHER_PORTRAITS[Math.floor(Math.random() * FATHER_PORTRAITS.length)],
-      daughter: DAUGHTER_PORTRAITS[Math.floor(Math.random() * DAUGHTER_PORTRAITS.length)],
-    });
-  }, []);
   useEffect(() => {
     let active = true;
-    const animate = () => { if (active) { setFrame((value) => value + 1); rafRef.current = requestAnimationFrame(animate); } };
+    const animate = () => {
+      if (active) {
+        const now = performance.now();
+        setDots(Array.from({ length: CELL_COUNT }, (_, index) => ({
+          index,
+          opacity: lastSeenRef.current[index] ? clamp(1 - (now - lastSeenRef.current[index]) / FADE_MS, 0, 1) : 0,
+        })));
+        rafRef.current = requestAnimationFrame(animate);
+      }
+    };
     rafRef.current = requestAnimationFrame(animate);
     return () => { active = false; if (rafRef.current) cancelAnimationFrame(rafRef.current); };
   }, []);
   const say = useCallback((text: string, who?: Speaker) => { setLine(text); if (who) setLineSpeaker(who); if (soundOn) speak(text); }, [soundOn]);
-  const clearDots = useCallback(() => { intensityRef.current.fill(0); lastSeenRef.current.fill(0); setFrame((value) => value + 1); }, []);
+  const clearDots = useCallback(() => {
+    intensityRef.current.fill(0);
+    lastSeenRef.current.fill(0);
+    setDots(Array.from({ length: CELL_COUNT }, (_, index) => ({ index, opacity: 0 })));
+  }, []);
   const acceptSample = useCallback((sample: TouchSample) => {
     if (!sample.touch || sample.x === null || sample.y === null) return;
     const x = clamp(Math.round(sample.x), 0, WIDTH - 1), y = clamp(Math.round(sample.y), 0, HEIGHT - 1), index = y * WIDTH + x;
@@ -155,7 +155,7 @@ export function TouchMonitor() {
     const distribution = probabilities?.length === 10 ? probabilities : Array.from({ length: 10 }, (_, digit) => digit === microResult ? 1 : 0);
     setPhase("thinking"); setMicrobitResult(microResult); setMicrobitProbabilities(distribution); say(pickLine(thinkingLines[responder], line), responder);
     let pc = { digit: microResult, confidence: 0 };
-    try { pc = await classifyOnPc(pixels, pcModel); } catch {}
+    try { pc = await classifyOnPc(pixels, pcModel); } catch { /* Keep the micro:bit result if PC inference is unavailable. */ }
     setPcModelUsed(pcModel);
     setPcResult(pc.digit); setPcConfidence(pc.confidence);
     void fetch("/api/inferences", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id: `${Date.now()}-${microResult}`, createdAt: new Date().toISOString(), result: microResult, label: pc.digit, source: "model", pixels }) }).catch(() => {});
@@ -189,14 +189,6 @@ export function TouchMonitor() {
     const onKeyDown = (event: KeyboardEvent) => { if (event.code === "Space" && !event.repeat) { event.preventDefault(); advanceDialogue(); } };
     window.addEventListener("keydown", onKeyDown); return () => window.removeEventListener("keydown", onKeyDown);
   }, [advanceDialogue]);
-
-  const disconnect = useCallback(async () => {
-    serialActiveRef.current = false;
-    if (demoTimerRef.current) window.clearTimeout(demoTimerRef.current);
-    try { await readerRef.current?.cancel(); } catch {} try { await portRef.current?.close(); } catch {}
-    readerRef.current = null; portRef.current = null; setConnection("idle");
-  }, []);
-  useEffect(() => () => { serialActiveRef.current = false; void readerRef.current?.cancel(); }, []);
 
   const stopCamera = useCallback(() => {
     cameraStreamRef.current?.getTracks().forEach((track) => track.stop());
@@ -238,46 +230,26 @@ export function TouchMonitor() {
     }
   };
 
-  const connect = async () => {
-    const serial = (navigator as SerialNavigator).serial;
-    if (!serial) { setError("ChromeまたはEdgeで開いてください"); setConnection("error"); return; }
-    setConnection("connecting"); setError("");
-    try {
-      const port = await serial.requestPort(); await port.open({ baudRate: 115200 });
-      portRef.current = port; serialActiveRef.current = true; setConnection("connected");
-      const decoder = new TextDecoder(); let pending = "";
-      while (port.readable && serialActiveRef.current) {
-        const reader = port.readable.getReader(); readerRef.current = reader;
-        try {
-          while (serialActiveRef.current) {
-            const { value, done } = await reader.read(); if (done) break;
-            pending += decoder.decode(value, { stream: true }); const lines = pending.split(/\r?\n/); pending = lines.pop() ?? "";
-            for (const serialLine of lines) {
-              if (serialLine.startsWith("#start,")) { clearDots(); setMicrobitResult(null); setMicrobitProbabilities(null); setPcResult(null); setPhase("drawing"); }
-              else if (serialLine.startsWith("#bitmap,")) { pendingBitmapRef.current = { time: Number(serialLine.split(",")[1]), rows: Array.from({ length: HEIGHT }, () => null) }; }
-              else if (serialLine.startsWith("#bitmap-row,")) {
-                const [, timeText, yText, hex = ""] = serialLine.split(","); const bitmap = pendingBitmapRef.current, time = Number(timeText), y = Number(yText);
-                if (bitmap?.time === time && y >= 0 && y < HEIGHT && /^[0-9a-fA-F]{32}$/.test(hex)) bitmap.rows[y] = Array.from({ length: WIDTH }, (_, x) => Number.parseInt(hex.slice(x * 2, x * 2 + 2), 16));
-              } else if (serialLine.startsWith("#prob,")) {
-                const fields = serialLine.split(","), time = Number(fields[1]), raw = fields.slice(2, 12).map(Number), sum = raw.reduce((total, value) => total + value, 0);
-                if (raw.length === 10 && raw.every((value) => Number.isFinite(value) && value >= 0) && sum > 0) pendingProbabilitiesRef.current = { time, values: raw.map((value) => value / sum) };
-              } else if (serialLine.startsWith("#result,")) {
-                const [, timeText, resultText] = serialLine.split(","), bitmap = pendingBitmapRef.current, result = Number(resultText);
-                const pixels = bitmap?.time === Number(timeText) && bitmap.rows.every(Boolean) ? bitmap.rows.flatMap((row) => row as number[]) : Array.from(intensityRef.current, (value) => Math.round(value * 255));
-                const probabilityFrame = pendingProbabilitiesRef.current, probabilities = probabilityFrame?.time === Number(timeText) ? probabilityFrame.values : undefined;
-                if (Number.isInteger(result) && result >= 0 && result <= 9) void finishRound(result, pixels, probabilities); pendingBitmapRef.current = null; pendingProbabilitiesRef.current = null;
-              } else { const sample = parseLine(serialLine); if (sample) acceptSample(sample); }
-            }
-          }
-        } finally { reader.releaseLock(); readerRef.current = null; }
-      }
-    } catch (reason) {
-      if ((reason as Error).name === "NotFoundError") setConnection("idle"); else { setError((reason as Error).message || "接続できませんでした"); setConnection("error"); }
-    }
-  };
+  useEffect(() => subscribe((serialLine) => {
+    setDemoActive(false);
+    if (serialLine.startsWith("#start,")) { clearDots(); setMicrobitResult(null); setMicrobitProbabilities(null); setPcResult(null); setPhase("drawing"); }
+    else if (serialLine.startsWith("#bitmap,")) { pendingBitmapRef.current = { time: Number(serialLine.split(",")[1]), rows: Array.from({ length: HEIGHT }, () => null) }; }
+    else if (serialLine.startsWith("#bitmap-row,")) {
+      const [, timeText, yText, hex = ""] = serialLine.split(","); const bitmap = pendingBitmapRef.current, time = Number(timeText), y = Number(yText);
+      if (bitmap?.time === time && y >= 0 && y < HEIGHT && /^[0-9a-fA-F]{32}$/.test(hex)) bitmap.rows[y] = Array.from({ length: WIDTH }, (_, x) => Number.parseInt(hex.slice(x * 2, x * 2 + 2), 16));
+    } else if (serialLine.startsWith("#prob,")) {
+      const fields = serialLine.split(","), time = Number(fields[1]), raw = fields.slice(2, 12).map(Number), sum = raw.reduce((total, value) => total + value, 0);
+      if (raw.length === 10 && raw.every((value) => Number.isFinite(value) && value >= 0) && sum > 0) pendingProbabilitiesRef.current = { time, values: raw.map((value) => value / sum) };
+    } else if (serialLine.startsWith("#result,")) {
+      const [, timeText, resultText] = serialLine.split(","), bitmap = pendingBitmapRef.current, result = Number(resultText);
+      const pixels = bitmap?.time === Number(timeText) && bitmap.rows.every(Boolean) ? bitmap.rows.flatMap((row) => row as number[]) : Array.from(intensityRef.current, (value) => Math.round(value * 255));
+      const probabilityFrame = pendingProbabilitiesRef.current, probabilities = probabilityFrame?.time === Number(timeText) ? probabilityFrame.values : undefined;
+      if (Number.isInteger(result) && result >= 0 && result <= 9) void finishRound(result, pixels, probabilities); pendingBitmapRef.current = null; pendingProbabilitiesRef.current = null;
+    } else { const sample = parseLine(serialLine); if (sample) acceptSample(sample); }
+  }), [acceptSample, clearDots, finishRound, subscribe]);
 
   const playDemo = async () => {
-    await disconnect(); clearDots(); setConnection("demo"); setPhase("drawing"); setMicrobitResult(null); setMicrobitProbabilities(null); setPcResult(null);
+    await disconnect(); clearDots(); setDemoActive(true); setPhase("drawing"); setMicrobitResult(null); setMicrobitProbabilities(null); setPcResult(null);
     const digit = [3, 6, 2, 8][(score.total + round) % 4];
     const paths: Record<number, Array<[number, number]>> = {
       2:[[4,3],[6,2],[9,2],[11,4],[10,7],[8,9],[6,11],[4,14],[7,15],[10,15],[12,15]],
@@ -295,7 +267,7 @@ export function TouchMonitor() {
   const resetGame = () => {
     if (demoTimerRef.current) window.clearTimeout(demoTimerRef.current);
     demoTimerRef.current = null;
-    if (connection === "demo") setConnection("idle");
+    setDemoActive(false);
     if ("speechSynthesis" in window) window.speechSynthesis.cancel();
     setSpeaker("むすめ");
     setLineSpeaker("むすめ");
@@ -307,7 +279,6 @@ export function TouchMonitor() {
     setMicrobitProbabilities(null);
     setPcResult(null);
     setPcConfidence(null);
-    setError("");
     setPortraits({
       father: FATHER_PORTRAITS[Math.floor(Math.random() * FATHER_PORTRAITS.length)],
       daughter: DAUGHTER_PORTRAITS[Math.floor(Math.random() * DAUGHTER_PORTRAITS.length)],
@@ -315,10 +286,10 @@ export function TouchMonitor() {
     clearDots();
   };
 
-  const dots = useMemo(() => { const now = performance.now(); return Array.from({ length:CELL_COUNT }, (_,index) => ({ index, opacity:lastSeenRef.current[index] ? clamp(1-(now-lastSeenRef.current[index])/FADE_MS,0,1) : 0 })); }, [frame]);
   const isFatherBack = speaker === "むすめ";
   const bubbleHasTail = isFatherBack ? lineSpeaker === "お父さん" : lineSpeaker === "むすめ";
-  const status = connection === "connected" ? "micro:bit 接続中" : connection === "demo" ? "デモプレイ" : connection === "connecting" ? "接続中…" : "未接続";
+  const uiConnection = demoActive ? "demo" : connection;
+  const status = connection === "connected" ? "micro:bit 接続中" : demoActive ? "デモプレイ" : connection === "connecting" ? "接続中…" : "未接続";
   const canAdvance = phase === "thinking" || phase === "answer" || phase === "reveal" || phase === "handoff";
 
   useEffect(() => {
@@ -327,10 +298,10 @@ export function TouchMonitor() {
     return () => window.clearTimeout(timer);
   }, [advanceDialogue, canAdvance, phase]);
 
-  return <main className={`game-shell${canAdvance ? " can-advance" : ""}`} onClick={canAdvance ? advanceDialogue : undefined}>
-    <header className="game-header"><div><p className="game-mark">MY DAD&apos;S BACK</p><h1>{isFatherBack ? "おとうさんのせなか" : "むすめのせなか"}</h1></div><div className="game-tools"><span className={`connection-badge state-${connection}`}><i />{status}</span><button className="camera-button" onClick={toggleCamera} aria-pressed={cameraActive}>{cameraActive ? "カメラOFF" : "カメラON"}</button><button className="sound-button" onClick={() => setSoundOn((value) => !value)} aria-pressed={soundOn}>{soundOn ? "声 ON" : "声 OFF"}</button></div></header>
+  return <main className={`game-shell${canAdvance ? " can-advance" : ""}`}>
+    <header className="game-header"><div><p className="game-mark">MY DAD&apos;S BACK</p><h1>{isFatherBack ? "おとうさんのせなか" : "むすめのせなか"}</h1></div><div className="game-tools"><Link className="view-switch-button" href="/touch-test">座標テスト</Link><span className={`connection-badge state-${uiConnection}`}><i />{status}</span><button className="camera-button" onClick={toggleCamera} aria-pressed={cameraActive}>{cameraActive ? "カメラOFF" : "カメラON"}</button><button className="sound-button" onClick={() => setSoundOn((value) => !value)} aria-pressed={soundOn}>{soundOn ? "声 ON" : "声 OFF"}</button></div></header>
     <section className={`game-visual-row${cameraActive ? " has-camera" : ""}`}>{cameraActive && <aside className="camera-panel is-active"><div className="camera-label"><i />CAMERA</div><div className="camera-frame"><video ref={videoRef} muted playsInline aria-label="カメラのライブ映像" /></div></aside>}<section className="play-stage" aria-label="背中に数字を書くゲーム"><div className="portrait-wrap"><img src={isFatherBack ? portraits.father : portraits.daughter} alt={isFatherBack ? "お父さんの後ろ姿" : "娘の後ろ姿"} /><div className={`touch-overlay ${isFatherBack ? "father-zone" : "daughter-zone"}${phase === "thinking" ? " is-thinking" : ""}`} aria-label="タッチ入力表示領域">{dots.map((dot) => <span key={dot.index} style={{ opacity:dot.opacity,transform:`scale(${.55+dot.opacity*.7})` }} />)}{phase === "thinking" && <div className="thinking-ripple"><b/><b/><b/></div>}</div></div></section></section>
     <section className={`speech-card speaker-${lineSpeaker === "むすめ" ? "daughter" : "father"}${bubbleHasTail ? " has-tail" : ""}`} aria-live="polite"><div className="speaker-icon">{lineSpeaker === "むすめ" ? "娘" : "父"}</div><div><p>{line}</p>{canAdvance && <small className="advance-hint">まもなく自動で進みます</small>}</div>{phase === "reveal" && <div className="answer-chip"><span>{pcModelLabel(pcModelUsed)}</span><b>{pcResult}</b><small>{pcConfidence !== null ? `${Math.round(pcConfidence*100)}%` : ""}</small></div>}{phase === "answer" && microbitProbabilities && (() => { const [top, second] = rankedProbabilities(microbitProbabilities); return <div className="answer-chip dad"><span>micro:bit</span><b>{top.digit}</b><small>{Math.round(top.probability*100)}%／次 {second.digit}: {Math.round(second.probability*100)}%</small></div>; })()}</section>
-    <nav className="game-controls" aria-label="ゲーム操作" onClick={(event) => event.stopPropagation()}><button className="connect-button" onClick={connection === "connected" ? disconnect : connect} disabled={connection === "connecting"}>{connection === "connected" ? "micro:bitを切断" : "micro:bitを接続"}</button><button className="demo-button" onClick={playDemo}>デモで遊ぶ</button><button className="reset-button" onClick={resetGame}>ゲームをリセット</button><label className="model-picker"><span>正解モデル</span><select value={pcModel} onChange={(event) => setPcModel(event.target.value as PcModelMode)}><option value="high">高精度 97.82%</option><option value="standard">標準 97.33%</option><option value="binary">二値・1px 94.54%</option></select></label>{!serialSupported && <p>実機接続はデスクトップ版Chrome / Edgeで利用できます。</p>}{error && <p className="game-error">{error}</p>}{cameraError && <p className="game-error">{cameraError}</p>}</nav>
+    <nav className="game-controls" aria-label="ゲーム操作"><button className="connect-button" onClick={() => { setDemoActive(false); void (connection === "connected" ? disconnect() : connect()); }} disabled={connection === "connecting"}>{connection === "connected" ? "micro:bitを切断" : "micro:bitを接続"}</button><button className="demo-button" onClick={playDemo}>デモで遊ぶ</button><button className="reset-button" onClick={resetGame}>ゲームをリセット</button><label className="model-picker"><span>正解モデル</span><select value={pcModel} onChange={(event) => setPcModel(event.target.value as PcModelMode)}><option value="high">高精度 97.82%</option><option value="standard">標準 97.33%</option><option value="binary">二値・1px 94.54%</option></select></label>{!serialSupported && <p>実機接続はデスクトップ版Chrome / Edgeで利用できます。</p>}{error && <p className="game-error">{error}</p>}{cameraError && <p className="game-error">{cameraError}</p>}</nav>
   </main>;
 }

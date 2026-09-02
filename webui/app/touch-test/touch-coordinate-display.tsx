@@ -1,12 +1,15 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import Link from "next/link";
+import { useSerial } from "../serial-context";
 
 const WIDTH = 16;
 const HEIGHT = 18;
 const CELL_COUNT = WIDTH * HEIGHT;
+const FADE_MS = 1500;
+const ACTIVE_MS = 120;
 
-type ConnectionState = "idle" | "connecting" | "connected" | "error";
 type TouchSample = {
   time: number;
   x: number | null;
@@ -14,14 +17,6 @@ type TouchSample = {
   touch: boolean;
   rawX: number | null;
   rawY: number | null;
-};
-type SerialPortLike = {
-  readable: ReadableStream<Uint8Array> | null;
-  open(options: { baudRate: number }): Promise<void>;
-  close(): Promise<void>;
-};
-type SerialNavigator = Navigator & {
-  serial?: { requestPort(): Promise<SerialPortLike> };
 };
 
 const emptySample: TouchSample = {
@@ -60,120 +55,60 @@ function parseSample(line: string): TouchSample | null {
 }
 
 export function TouchCoordinateDisplay() {
-  const [connection, setConnection] = useState<ConnectionState>("idle");
+  const { connection, serialSupported, error, connect, disconnect, subscribe } = useSerial();
   const [sample, setSample] = useState<TouchSample>(emptySample);
   const [sampleCount, setSampleCount] = useState(0);
   const [receiveRate, setReceiveRate] = useState(0);
-  const [frame, setFrame] = useState(0);
-  const [error, setError] = useState("");
-  const [serialSupported, setSerialSupported] = useState(false);
-  const portRef = useRef<SerialPortLike | null>(null);
-  const readerRef = useRef<ReadableStreamDefaultReader<Uint8Array> | null>(null);
-  const heatRef = useRef(new Uint32Array(CELL_COUNT));
+  const [cells, setCells] = useState(() => Array.from({ length: CELL_COUNT }, (_, index) => ({ index, active: false, opacity: 0 })));
+  const lastSeenRef = useRef(new Float64Array(CELL_COUNT));
   const packetTimesRef = useRef<number[]>([]);
 
   useEffect(() => {
-    setSerialSupported(Boolean((navigator as SerialNavigator).serial));
     const timer = window.setInterval(() => {
       const now = performance.now();
       packetTimesRef.current = packetTimesRef.current.filter((time) => time >= now - 1000);
       setReceiveRate(packetTimesRef.current.length);
     }, 250);
-    return () => window.clearInterval(timer);
+    const fadeTimer = window.setInterval(() => {
+      const now = performance.now();
+      if (lastSeenRef.current.some((lastSeen) => lastSeen > now - FADE_MS)) {
+        setCells(Array.from({ length: CELL_COUNT }, (_, index) => {
+          const lastSeen = lastSeenRef.current[index];
+          const age = lastSeen === 0 ? FADE_MS : now - lastSeen;
+          return { index, active: age <= ACTIVE_MS, opacity: clamp(1 - age / FADE_MS, 0, 1) };
+        }));
+      }
+    }, 50);
+    return () => {
+      window.clearInterval(timer);
+      window.clearInterval(fadeTimer);
+    };
   }, []);
 
   const acceptSample = useCallback((next: TouchSample) => {
     if (next.touch && next.x !== null && next.y !== null) {
-      heatRef.current[next.y * WIDTH + next.x] += 1;
+      const index = next.y * WIDTH + next.x;
+      lastSeenRef.current[index] = performance.now();
+      setCells((current) => current.map((cell) => cell.index === index ? { ...cell, active: true, opacity: 1 } : cell));
     }
     packetTimesRef.current.push(performance.now());
     setSample(next);
     setSampleCount((count) => count + 1);
-    setFrame((value) => value + 1);
   }, []);
 
-  const disconnect = useCallback(async () => {
-    try { await readerRef.current?.cancel(); } catch {}
-    readerRef.current = null;
-    try { await portRef.current?.close(); } catch {}
-    portRef.current = null;
-    setConnection("idle");
-  }, []);
-
-  useEffect(() => () => {
-    void readerRef.current?.cancel();
-  }, []);
-
-  const connect = async () => {
-    const serial = (navigator as SerialNavigator).serial;
-    if (!serial) {
-      setError("Web Serialに対応したChromeまたはEdgeで開いてください。");
-      setConnection("error");
-      return;
-    }
-
-    setConnection("connecting");
-    setError("");
-    try {
-      const port = await serial.requestPort();
-      await port.open({ baudRate: 115200 });
-      portRef.current = port;
-      setConnection("connected");
-
-      const decoder = new TextDecoder();
-      let pending = "";
-      while (port.readable) {
-        const reader = port.readable.getReader();
-        readerRef.current = reader;
-        try {
-          while (true) {
-            const { value, done } = await reader.read();
-            if (done) break;
-            pending += decoder.decode(value, { stream: true });
-            const lines = pending.split(/\r?\n/);
-            pending = lines.pop() ?? "";
-            for (const line of lines) {
-              const parsed = parseSample(line);
-              if (parsed) acceptSample(parsed);
-            }
-          }
-        } finally {
-          reader.releaseLock();
-          readerRef.current = null;
-        }
-        break;
-      }
-    } catch (reason) {
-      if ((reason as Error).name === "NotFoundError") {
-        setConnection("idle");
-      } else {
-        setError((reason as Error).message || "micro:bitへ接続できませんでした。");
-        setConnection("error");
-      }
-    }
-  };
+  useEffect(() => subscribe((line) => {
+    const parsed = parseSample(line);
+    if (parsed) acceptSample(parsed);
+  }), [acceptSample, subscribe]);
 
   const clearDisplay = () => {
-    heatRef.current.fill(0);
+    lastSeenRef.current.fill(0);
     packetTimesRef.current = [];
     setSample(emptySample);
     setSampleCount(0);
     setReceiveRate(0);
-    setFrame((value) => value + 1);
+    setCells(Array.from({ length: CELL_COUNT }, (_, index) => ({ index, active: false, opacity: 0 })));
   };
-
-  const maxHeat = Math.max(1, ...heatRef.current);
-  const cells = useMemo(() => Array.from({ length: CELL_COUNT }, (_, index) => {
-    const x = index % WIDTH;
-    const y = Math.floor(index / WIDTH);
-    const heat = heatRef.current[index];
-    return {
-      index,
-      heat,
-      active: sample.touch && sample.x === x && sample.y === y,
-      opacity: heat > 0 ? 0.18 + 0.72 * (heat / maxHeat) : 0,
-    };
-  }), [frame, maxHeat, sample.touch, sample.x, sample.y]);
 
   const statusLabel = connection === "connected" ? "接続中" : connection === "connecting" ? "接続しています…" : connection === "error" ? "接続エラー" : "未接続";
   const rawXPercent = sample.rawX === null ? 0 : clamp((sample.rawX / 1023) * 100, 0, 100);
@@ -186,11 +121,14 @@ export function TouchCoordinateDisplay() {
         <h1>タッチ座標テスト</h1>
         <span>推論処理なし · 16 × 18 / 115200 baud</span>
       </div>
-      <div className={`touch-test-status state-${connection}`}><i />{statusLabel}</div>
+      <div className="touch-test-header-actions">
+        <Link className="touch-test-game-link" href="/">ゲーム画面</Link>
+        <div className={`touch-test-status state-${connection}`}><i />{statusLabel}</div>
+      </div>
     </header>
 
     <div className="touch-test-actions">
-      <button className="connect" onClick={connection === "connected" ? disconnect : connect} disabled={connection === "connecting"}>
+      <button className="connect" onClick={() => void (connection === "connected" ? disconnect() : connect())} disabled={connection === "connecting"}>
         {connection === "connected" ? "micro:bitを切断" : "micro:bitを接続"}
       </button>
       <button className="clear" onClick={clearDisplay}>表示をクリア</button>

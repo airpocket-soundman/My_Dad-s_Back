@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import { Kosugi_Maru, Geist_Mono } from "next/font/google";
+import { SerialProvider } from "./serial-context";
 import "./globals.css";
 
 const gameFont = Kosugi_Maru({
@@ -28,7 +29,7 @@ export default function RootLayout({
       <body
         className={`${gameFont.variable} ${geistMono.variable}`}
       >
-        {children}
+        <SerialProvider>{children}</SerialProvider>
       </body>
     </html>
   );
