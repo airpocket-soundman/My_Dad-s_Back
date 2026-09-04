@@ -1,6 +1,9 @@
+import { createReadStream, statSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import { sites } from "@openai/sites-vite-plugin";
 import vinext from "vinext";
-import { defineConfig } from "vite";
+import { defineConfig, type Plugin } from "vite";
 import hostingConfig from "./.openai/hosting.json";
 
 const SITE_CREATOR_PLACEHOLDER_DATABASE_ID =
@@ -10,6 +13,61 @@ const { d1, r2 } = hostingConfig;
 
 // macOS Seatbelt blocks FSEvents, so Codex previews need polling for HMR.
 const isCodexSeatbeltSandbox = process.env.CODEX_SANDBOX === "seatbelt";
+const GUIDE_VIDEO_FILENAME = "おとうさんのせなか説明.mp4";
+
+function localGuideVideo(): Plugin {
+  return {
+    name: "local-guide-video",
+    apply: "serve",
+    configureServer(server) {
+      server.middlewares.use("/local-guide-video", (request, response, next) => {
+        if (request.method !== "GET" && request.method !== "HEAD") return next();
+        const videoPath = join(process.env.USERPROFILE || homedir(), "Desktop", GUIDE_VIDEO_FILENAME);
+        let size: number;
+        try {
+          size = statSync(videoPath).size;
+        } catch {
+          response.statusCode = 404;
+          response.setHeader("Content-Type", "text/plain; charset=utf-8");
+          response.end(`デスクトップに「${GUIDE_VIDEO_FILENAME}」が見つかりません。`);
+          return;
+        }
+
+        let start = 0;
+        let end = size - 1;
+        let statusCode = 200;
+        const range = request.headers.range?.match(/^bytes=(\d*)-(\d*)$/);
+        if (range) {
+          if (!range[1] && range[2]) {
+            start = Math.max(0, size - Number(range[2]));
+          } else {
+            start = Number(range[1] || 0);
+            end = range[2] ? Math.min(size - 1, Number(range[2])) : end;
+          }
+          if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start > end || start >= size) {
+            response.statusCode = 416;
+            response.setHeader("Content-Range", `bytes */${size}`);
+            response.end();
+            return;
+          }
+          statusCode = 206;
+          response.setHeader("Content-Range", `bytes ${start}-${end}/${size}`);
+        }
+
+        response.statusCode = statusCode;
+        response.setHeader("Accept-Ranges", "bytes");
+        response.setHeader("Cache-Control", "no-store");
+        response.setHeader("Content-Length", String(end - start + 1));
+        response.setHeader("Content-Type", "video/mp4");
+        if (request.method === "HEAD") {
+          response.end();
+          return;
+        }
+        createReadStream(videoPath, { start, end }).pipe(response);
+      });
+    },
+  };
+}
 
 const localBindingConfig = {
   main: "./worker/index.ts",
@@ -48,6 +106,7 @@ export default defineConfig(async () => {
       ? { watch: { useFsEvents: false, usePolling: true } }
       : undefined,
     plugins: [
+      localGuideVideo(),
       vinext(),
       sites(),
       cloudflare({

@@ -26,7 +26,7 @@ npm run dev
 
 ## micro:bitを接続する
 
-1. `firmware/microbit-v2-mnist.hex`をmicro:bit V2へ書き込む。
+1. 通常版は`firmware/microbit-v2-touch-panel-test.hex`、二値・1ピクセル版は`firmware/microbit-v2-touch-panel-test-binary.hex`をmicro:bit V2へ書き込む。
 2. micro:bitをUSBでPCへ接続する。
 3. ChromeまたはEdgeでゲーム画面を開く。
 4. 「micro:bitを接続」を押し、表示されたmicro:bitを選択する。

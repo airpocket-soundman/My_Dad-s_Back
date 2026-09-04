@@ -251,6 +251,8 @@ function finishCharacter(now: number): void {
 
 serial.redirectToUSB()
 serial.setBaudRate(BaudRate.BaudRate115200)
+input.onButtonPressed(Button.A, function () { serial.writeLine("#button,A") })
+input.onButtonPressed(Button.B, function () { serial.writeLine("#button,B") })
 releaseAll()
 let lastIdleReport = 0
 

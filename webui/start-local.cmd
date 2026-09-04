@@ -20,7 +20,16 @@ if not exist "node_modules\" (
   )
 )
 
-echo Starting My Dad's Back at http://localhost:3000/
-start "" /b powershell -NoProfile -WindowStyle Hidden -Command "Start-Sleep -Seconds 3; Start-Process 'http://localhost:3000/'"
+set "APP_URL=http://localhost:3000/"
+set "BROWSER_EXE="
+if exist "%ProgramFiles%\Google\Chrome\Application\chrome.exe" set "BROWSER_EXE=%ProgramFiles%\Google\Chrome\Application\chrome.exe"
+if not defined BROWSER_EXE if exist "%ProgramFiles(x86)%\Microsoft\Edge\Application\msedge.exe" set "BROWSER_EXE=%ProgramFiles(x86)%\Microsoft\Edge\Application\msedge.exe"
+
+echo Starting My Dad's Back at %APP_URL%
+if defined BROWSER_EXE (
+  start "" /b powershell -NoProfile -WindowStyle Hidden -Command "Start-Sleep -Seconds 3; Start-Process -FilePath '%BROWSER_EXE%' -ArgumentList '%APP_URL%'"
+) else (
+  start "" /b powershell -NoProfile -WindowStyle Hidden -Command "Start-Sleep -Seconds 3; Start-Process '%APP_URL%'"
+)
 call npm run dev
 endlocal

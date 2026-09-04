@@ -112,10 +112,12 @@ export function TouchMonitor() {
   const [soundOn, setSoundOn] = useState(false);
   const [cameraActive, setCameraActive] = useState(false);
   const [cameraError, setCameraError] = useState("");
+  const [guideOpen, setGuideOpen] = useState(false);
   const [pcModel, setPcModel] = useState<PcModelMode>("high");
   const [pcModelUsed, setPcModelUsed] = useState<PcModelMode>("high");
   const [portraits, setPortraits] = useState({ father: FATHER_PORTRAITS[0], daughter: DAUGHTER_PORTRAITS[0] });
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const guideVideoRef = useRef<HTMLVideoElement | null>(null);
   const cameraStreamRef = useRef<MediaStream | null>(null);
   const demoTimerRef = useRef<number | null>(null);
   const pendingBitmapRef = useRef<PendingBitmap | null>(null);
@@ -123,6 +125,12 @@ export function TouchMonitor() {
   const intensityRef = useRef(new Float64Array(CELL_COUNT));
   const lastSeenRef = useRef(new Float64Array(CELL_COUNT));
   const rafRef = useRef<number | null>(null);
+  const closeGuide = useCallback(() => {
+    guideVideoRef.current?.pause();
+    if (guideVideoRef.current) guideVideoRef.current.currentTime = 0;
+    setGuideOpen(false);
+  }, []);
+
   useEffect(() => {
     let active = true;
     const animate = () => {
@@ -231,6 +239,8 @@ export function TouchMonitor() {
   };
 
   useEffect(() => subscribe((serialLine) => {
+    if (serialLine === "#button,A") { setGuideOpen(true); return; }
+    if (serialLine === "#button,B") { closeGuide(); return; }
     setDemoActive(false);
     if (serialLine.startsWith("#start,")) { clearDots(); setMicrobitResult(null); setMicrobitProbabilities(null); setPcResult(null); setPhase("drawing"); }
     else if (serialLine.startsWith("#bitmap,")) { pendingBitmapRef.current = { time: Number(serialLine.split(",")[1]), rows: Array.from({ length: HEIGHT }, () => null) }; }
@@ -246,7 +256,7 @@ export function TouchMonitor() {
       const probabilityFrame = pendingProbabilitiesRef.current, probabilities = probabilityFrame?.time === Number(timeText) ? probabilityFrame.values : undefined;
       if (Number.isInteger(result) && result >= 0 && result <= 9) void finishRound(result, pixels, probabilities); pendingBitmapRef.current = null; pendingProbabilitiesRef.current = null;
     } else { const sample = parseLine(serialLine); if (sample) acceptSample(sample); }
-  }), [acceptSample, clearDots, finishRound, subscribe]);
+  }), [acceptSample, clearDots, closeGuide, finishRound, subscribe]);
 
   const playDemo = async () => {
     await disconnect(); clearDots(); setDemoActive(true); setPhase("drawing"); setMicrobitResult(null); setMicrobitProbabilities(null); setPcResult(null);
@@ -298,10 +308,18 @@ export function TouchMonitor() {
     return () => window.clearTimeout(timer);
   }, [advanceDialogue, canAdvance, phase]);
 
+  useEffect(() => {
+    if (!guideOpen) return;
+    const closeOnEscape = (event: KeyboardEvent) => { if (event.key === "Escape") closeGuide(); };
+    window.addEventListener("keydown", closeOnEscape);
+    return () => window.removeEventListener("keydown", closeOnEscape);
+  }, [closeGuide, guideOpen]);
+
   return <main className={`game-shell${canAdvance ? " can-advance" : ""}`}>
     <header className="game-header"><div><p className="game-mark">MY DAD&apos;S BACK</p><h1>{isFatherBack ? "おとうさんのせなか" : "むすめのせなか"}</h1></div><div className="game-tools"><Link className="view-switch-button" href="/touch-test">座標テスト</Link><span className={`connection-badge state-${uiConnection}`}><i />{status}</span><button className="camera-button" onClick={toggleCamera} aria-pressed={cameraActive}>{cameraActive ? "カメラOFF" : "カメラON"}</button><button className="sound-button" onClick={() => setSoundOn((value) => !value)} aria-pressed={soundOn}>{soundOn ? "声 ON" : "声 OFF"}</button></div></header>
     <section className={`game-visual-row${cameraActive ? " has-camera" : ""}`}>{cameraActive && <aside className="camera-panel is-active"><div className="camera-label"><i />CAMERA</div><div className="camera-frame"><video ref={videoRef} muted playsInline aria-label="カメラのライブ映像" /></div></aside>}<section className="play-stage" aria-label="背中に数字を書くゲーム"><div className="portrait-wrap"><img src={isFatherBack ? portraits.father : portraits.daughter} alt={isFatherBack ? "お父さんの後ろ姿" : "娘の後ろ姿"} /><div className={`touch-overlay ${isFatherBack ? "father-zone" : "daughter-zone"}${phase === "thinking" ? " is-thinking" : ""}`} aria-label="タッチ入力表示領域">{dots.map((dot) => <span key={dot.index} style={{ opacity:dot.opacity,transform:`scale(${.55+dot.opacity*.7})` }} />)}{phase === "thinking" && <div className="thinking-ripple"><b/><b/><b/></div>}</div></div></section></section>
     <section className={`speech-card speaker-${lineSpeaker === "むすめ" ? "daughter" : "father"}${bubbleHasTail ? " has-tail" : ""}`} aria-live="polite"><div className="speaker-icon">{lineSpeaker === "むすめ" ? "娘" : "父"}</div><div><p>{line}</p>{canAdvance && <small className="advance-hint">まもなく自動で進みます</small>}</div>{phase === "reveal" && <div className="answer-chip"><span>{pcModelLabel(pcModelUsed)}</span><b>{pcResult}</b><small>{pcConfidence !== null ? `${Math.round(pcConfidence*100)}%` : ""}</small></div>}{phase === "answer" && microbitProbabilities && (() => { const [top, second] = rankedProbabilities(microbitProbabilities); return <div className="answer-chip dad"><span>micro:bit</span><b>{top.digit}</b><small>{Math.round(top.probability*100)}%／次 {second.digit}: {Math.round(second.probability*100)}%</small></div>; })()}</section>
-    <nav className="game-controls" aria-label="ゲーム操作"><button className="connect-button" onClick={() => { setDemoActive(false); void (connection === "connected" ? disconnect() : connect()); }} disabled={connection === "connecting"}>{connection === "connected" ? "micro:bitを切断" : "micro:bitを接続"}</button><button className="demo-button" onClick={playDemo}>デモで遊ぶ</button><button className="reset-button" onClick={resetGame}>ゲームをリセット</button><label className="model-picker"><span>正解モデル</span><select value={pcModel} onChange={(event) => setPcModel(event.target.value as PcModelMode)}><option value="high">高精度 97.82%</option><option value="standard">標準 97.33%</option><option value="binary">二値・1px 94.54%</option></select></label>{!serialSupported && <p>実機接続はデスクトップ版Chrome / Edgeで利用できます。</p>}{error && <p className="game-error">{error}</p>}{cameraError && <p className="game-error">{cameraError}</p>}</nav>
+    <nav className="game-controls" aria-label="ゲーム操作"><button className="connect-button" onClick={() => { setDemoActive(false); void (connection === "connected" ? disconnect() : connect()); }} disabled={connection === "connecting"}>{connection === "connected" ? "micro:bitを切断" : "micro:bitを接続"}</button><button className="demo-button" onClick={playDemo}>デモで遊ぶ</button><button className="guide-button" onClick={() => setGuideOpen(true)}>説明動画を見る（約2分30秒）</button><button className="reset-button" onClick={resetGame}>ゲームをリセット</button><label className="model-picker"><span>正解モデル</span><select value={pcModel} onChange={(event) => setPcModel(event.target.value as PcModelMode)}><option value="high">高精度 97.82%</option><option value="standard">標準 97.33%</option><option value="binary">二値・1px 94.54%</option></select></label>{!serialSupported && <p>実機接続はデスクトップ版Chrome / Edgeで利用できます。</p>}{error && <p className="game-error">{error}</p>}{cameraError && <p className="game-error">{cameraError}</p>}</nav>
+    {guideOpen && <div className="guide-modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) closeGuide(); }}><section className="guide-modal" role="dialog" aria-modal="true" aria-labelledby="guide-video-title"><header><div><span>HOW TO PLAY</span><h2 id="guide-video-title">おとうさんのせなか 説明動画</h2></div><button type="button" onClick={closeGuide} aria-label="説明動画を閉じる">×</button></header><video ref={guideVideoRef} src="/local-guide-video" controls autoPlay playsInline preload="metadata">お使いのブラウザーは動画再生に対応していません。</video></section></div>}
   </main>;
 }
